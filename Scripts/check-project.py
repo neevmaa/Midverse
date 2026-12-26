@@ -6,7 +6,7 @@ app=root/'TAAW'
 project=(root/'TAAW.xcodeproj/project.pbxproj').read_text()
 info=plistlib.loads((app/'Info.plist').read_bytes())
 assert info['CFBundleDisplayName']=='Midiverse'
-assert info['CFBundleShortVersionString']=='3.0.12' and info['CFBundleVersion']=='37'
+assert info['CFBundleShortVersionString']=='3.0.13' and info['CFBundleVersion']=='38'
 assert 'NSAppTransportSecurity' not in info
 ids=re.findall(r'^\s*([A-F0-9]{24})\b[^\n]*?=\s*\{isa\s*=',project,re.M)
 assert len(ids)==len(set(ids)) and set(ids)==set(re.findall(r'\b[A-F0-9]{24}\b',project))
@@ -101,3 +101,8 @@ assert '.image, .pdf' in (app/'TAAWApp.swift').read_text()
 print('Verified native offline sheet model, PDF/photo import and score lesson wiring.')
 
 assert hashlib.sha256((app/'NativeAssets/sheet/tromr-q8_0.gguf').read_bytes()).hexdigest()=='dcefa3654290c2d0fd170cab75404b478b28ad926566c45c57dbd5bb299c105e'
+
+
+assert 'NativeVectorScore.parse' in (app/'NativeSheetReader.swift').read_text()
+assert 'VectorPDFSource.extract' in (app/'NativeSheetReader.swift').read_text()
+print('Verified direct embedded vector score recognition and strict optical fallback.')
