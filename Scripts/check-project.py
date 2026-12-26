@@ -6,7 +6,7 @@ app=root/'TAAW'
 project=(root/'TAAW.xcodeproj/project.pbxproj').read_text()
 info=plistlib.loads((app/'Info.plist').read_bytes())
 assert info['CFBundleDisplayName']=='Midiverse'
-assert info['CFBundleShortVersionString']=='3.0.13' and info['CFBundleVersion']=='38'
+assert info['CFBundleShortVersionString']=='3.0.14' and info['CFBundleVersion']=='39'
 assert 'NSAppTransportSecurity' not in info
 ids=re.findall(r'^\s*([A-F0-9]{24})\b[^\n]*?=\s*\{isa\s*=',project,re.M)
 assert len(ids)==len(set(ids)) and set(ids)==set(re.findall(r'\b[A-F0-9]{24}\b',project))
@@ -48,6 +48,8 @@ import struct
 icon=(app/'Assets.xcassets/AppIcon.appiconset/AppIcon.png').read_bytes()
 assert icon[:8]==b'\x89PNG\r\n\x1a\n' and struct.unpack('!II',icon[16:24])==(1024,1024)
 assert icon[25]==2, "App icon must use opaque RGB."
+assert hashlib.sha256(icon).hexdigest()=='52ec256c1e8692a8adb35d996f88d7ab894b67f615cae5b4d75e19b5e28854db', "Approved graphite app icon changed."
+assert hashlib.sha256((root/'icons/08-before-graphite-wave.png').read_bytes()).hexdigest()=='b39e3ab4a175f59fa3357f1ddef5df3a200e5d0bab4394b162a016326e1c7bc2', "Previous icon backup changed."
 print("Verified new icon archive, opaque iOS icon and coordinated SwiftUI tint.")
 
 assert 'NativeHeading(eyebrow: "YOUR PRIVATE", title: "Music Studio")' in nativeui
