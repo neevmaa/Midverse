@@ -1,0 +1,13 @@
+.DS_Store
+xcuserdata/
+*.xcuserstate
+build/
+dist/
+DerivedData/
+*.ipa
+*.mobileprovision
+*.p12
+*.pem
+*.key
+.env*
+/TAAW/NativeAssets/precision/piano_note_pedal.onnx

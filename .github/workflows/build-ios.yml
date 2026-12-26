@@ -1,0 +1,66 @@
+name: Build Midiverse unsigned IPA
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'TAAW/**'
+      - 'TAAW.xcodeproj/**'
+      - 'Scripts/**'
+      - 'icons/**'
+      - '.github/workflows/build-ios.yml'
+permissions:
+  contents: read
+concurrency:
+  group: midiverse-ios-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify SDK
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = "27.3"
+      - name: Restore and validate model assets
+        run: |
+          bash Scripts/fetch-build-assets.sh
+          python3 Scripts/check-project.py
+      - name: Run native command-line regression tests
+        run: |
+          bash Scripts/check-evidence.sh
+          bash Scripts/check-sheet.sh
+          bash Scripts/check-sheet-glyphs.sh
+      - name: Compile iPhone and iPad release
+        run: |
+          xcodebuild -project TAAW.xcodeproj -scheme TAAW -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/midiverse-build" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO DEBUG_INFORMATION_FORMAT=dwarf build
+      - name: Verify and package unsigned IPA
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/midiverse-build/Build/Products/Release-iphoneos/TAAW.app"
+          python3 Scripts/verify-bundle.py "$app"
+          mkdir -p dist/Payload
+          ditto "$app" dist/Payload/TAAW.app
+          (cd dist && zip -qry -4 midiverse.ipa Payload)
+          unzip -tq dist/midiverse.ipa
+          (cd dist && shasum -a 256 midiverse.ipa | tee midiverse.ipa.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: midiverse-unsigned-${{ github.run_number }}
+          path: |
+            dist/midiverse.ipa
+            dist/midiverse.ipa.sha256
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error

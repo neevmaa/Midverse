@@ -1,0 +1,10 @@
+High-resolution Piano Transcription with Pedals by Regressing Onset and Offset Times
+Qiuqiang Kong, Bochen Li, Xuchen Song, Yuan Wan, Yuxuan Wang
+IEEE/ACM TASLP 2021, https://arxiv.org/abs/2010.01815
+Original code: https://github.com/qiuqiangkong/piano_transcription_inference (MIT)
+Weights: https://zenodo.org/record/4034264 (CC BY 4.0)
+ONNX conversion: https://huggingface.co/leejsool/dsmuse-models (CC BY 4.0; same weights)
+piano_note_pedal.onnx SHA-256: cb715b94afb73676a994e879e406d158201a0d4e89c8f1e094bcf82bc546f0a2
+This application uses the model to verify source-detected note pitches and timing.
+It does not use the model to invent new musical material. No changes to the weights.
+Reference note detection and regression peak selection ported to JavaScript.

@@ -1,0 +1,12 @@
+Salamander Grand Piano V3 — stereo Yamaha C5 grand piano samples.
+Original performance samples by Alexander Holm (axeldenstore@gmail.com).
+Source: https://github.com/sfzinstruments/SalamanderGrandPiano
+Instrument information: https://sfzinstruments.github.io/pianos/salamander/
+License: Creative Commons Attribution 3.0 Unported, https://creativecommons.org/licenses/by/3.0/
+Adaptations for M I D I: select five original velocity layers (3, 6, 9, 12, 15)
+and all 30 sampled notes; transcode isolated stereo recordings to AAC at 44.1 kHz,
+keeping up to 16 seconds of lower-register decay and 12 seconds in higher
+registers. Adjacent keys pitch-shift the existing recorded samples. The
+in-app sampler selects a layer based on MIDI velocity and follows existing
+MIDI note attacks, duration, dynamics and CC64/CC67 pedal events. No musical
+performance is included in this sample bank.

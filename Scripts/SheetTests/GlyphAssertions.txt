@@ -1,0 +1,23 @@
+let url = URL(fileURLWithPath: CommandLine.arguments[1])
+let image = CGImageSourceCreateImageAtIndex(CGImageSourceCreateWithURL(url as CFURL,nil)!,0,nil)!
+private let raster=try SheetRaster(image)
+private let systems=raster.systems()
+precondition(systems.count==2,"Expected both printed grand-staff systems")
+for (i,system) in systems.enumerated(){
+    let crop=raster.image(crop:system)!
+    let r=try SheetRaster(crop)
+    let bars=raster.barlines(for:system)
+    precondition(bars.count==3)
+    let columns=r.noteColumns(system:system,barlines:bars)
+    precondition(columns.count==2 && columns[0].count>=4 && columns[1].count==4)
+    let marks=SheetGlyphScanner.scan(r,system:system)
+    if i==0 {
+        let a=marks.filter{if case .pedalDown=$0.kind{return true};return false}
+        let b=marks.filter{if case .pedalUp=$0.kind{return true};return false}
+        let d=marks.filter{if case .dynamic(let v)=$0.kind{return abs(v-0.72)<0.01};return false}
+        let f=marks.filter{if case .fermata=$0.kind{return true};return false}
+        precondition(a.count==1 && b.count==1 && d.count==1 && f.count==1)
+        precondition(abs(a[0].x-0.218)<0.025 && abs(b[0].x-0.480)<0.025)
+    }else{precondition(marks.isEmpty,"Unmarked system must not invent signs")}
+}
+print("Native shape regression: two systems, barlines, note columns, pedal down/up, mf, fermata and no false positives on blank-marking system PASS")
