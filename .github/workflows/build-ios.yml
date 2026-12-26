@@ -39,6 +39,10 @@ jobs:
           bash Scripts/check-evidence.sh
           bash Scripts/check-sheet.sh
           bash Scripts/check-sheet-glyphs.sh
+          bash Scripts/check-editor.sh
+          bash Scripts/check-library.sh
+          swiftc -parse-as-library TAAW/NativeGuidedPractice.swift Scripts/PracticeTests/PracticeTests.swift -o "$RUNNER_TEMP/midiverse-practice-tests"
+          "$RUNNER_TEMP/midiverse-practice-tests"
       - name: Compile iPhone and iPad release
         run: |
           xcodebuild -project TAAW.xcodeproj -scheme TAAW -configuration Release \

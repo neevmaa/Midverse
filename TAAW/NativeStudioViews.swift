@@ -240,6 +240,11 @@ private struct NativeMusicStudio: View {
                 }
                 Text(s.status).font(.caption).foregroundStyle(muted).multilineTextAlignment(.center)
             }
+            if model.canSaveLibraryPiece || model.librarySaving {
+                Button(model.librarySaving ? "Saving…" : (model.currentLibraryID == nil ? "Save to Library":"Update Library Piece")) {
+                    model.saveLibraryPiece()
+                }.buttonStyle(StudioButtonStyle()).disabled(!model.canSaveLibraryPiece)
+            }
             HStack(spacing: 6) {
                 Circle().fill(accent).frame(width: 5,height:5)
                 Text("ON-DEVICE PROCESSING · No paid API").font(.caption2).tracking(0.8).foregroundStyle(muted)
@@ -531,13 +536,16 @@ private struct NativeRangeTrack: View {
 
 private struct NativePianoStudio: View {
     @ObservedObject var model: StudioModel
+    @State private var editedNote: NativeNoteSelection?
     var p:NativePianoState{model.pianoState}
     var body: some View {
         VStack(spacing:13) {
             NativeHeading(eyebrow:"CONCERT GRAND",title:p.loaded ? "Transcribed Piece":"Piano")
             if p.loaded {
-                NativePianoRoll(state:p,notes:model.pianoNotes) { model.command("key",$0) }
-                    .disabled(model.studioState.busy)
+                NativePianoRoll(state:p,notes:model.pianoNotes,editingNotes:model.noteEditingActive,
+                                noteSelected:{ editedNote=model.noteSelectionForEditing($0) },
+                                keyPlayed:{ model.command("key",$0) })
+                    .disabled(model.studioState.busy || model.librarySaving)
                 VStack(spacing:10) {
                     Text("DRAG LOOP RANGE").font(.caption.weight(.semibold)).tracking(1.5).foregroundStyle(muted)
                     NativeRangeTrack(duration:p.duration,start:p.lo,end:p.hi,position:p.position,peaks:[],notes:model.pianoNotes,isLoop:true){a,b,kind in
@@ -572,17 +580,64 @@ private struct NativePianoStudio: View {
                     if model.studioState.busy{Text("Studio is processing audio…").font(.caption).foregroundStyle(muted)}
                 }
                 .modifier(PanelStyle())
-                .disabled(model.studioState.busy)
+                .disabled(model.studioState.busy || model.librarySaving)
                 HStack(spacing:10) {
                     NativeDropdown(title:"ARRANGEMENT",value:p.level,options:[("original","Original"),("beginner","Beginner"),("intermediate","Intermediate"),("advanced","Advanced")]){model.command("difficulty",$0)}
                     NativeDropdown(title:"PRACTICE HAND",value:p.hand,options:[("B","Both"),("L","Left"),("R","Right")]){model.command("hand",$0)}
-                }.disabled(model.studioState.busy)
+                }.disabled(model.studioState.busy || model.librarySaving)
                 Text(p.details).font(.caption).foregroundStyle(muted).multilineTextAlignment(.center)
                 HStack(spacing:18) {
                     legend("Left hand",color:leftTint,active:p.hand != "R")
                     legend("Right hand",color:accent,active:p.hand != "L")
                 }.font(.caption).foregroundStyle(muted)
+                HStack(spacing:8) {
+                    Button {
+                        if model.noteEditingActive { model.endNoteEditing() }
+                        else { model.beginNoteEditing() }
+                    } label: {
+                        Label(model.noteEditingActive ? "Done editing":"Edit notes",
+                              systemImage:model.noteEditingActive ? "checkmark":"pencil")
+                    }
+                    .buttonStyle(StudioButtonStyle(selected:model.noteEditingActive,compact:true))
+                    if model.noteEditingActive {
+                        Button { model.undoNoteEdit() } label: { Label("Undo",systemImage:"arrow.uturn.backward") }
+                            .buttonStyle(StudioButtonStyle(compact:true))
+                            .disabled(!model.canUndoNoteEdit)
+                        if model.studioState.canSaveMidi {
+                            Button { model.exportEditedMidi() } label: { Image(systemName:"square.and.arrow.up") }
+                                .buttonStyle(StudioButtonStyle(compact:true))
+                                .accessibilityLabel("Export corrected MIDI")
+                        }
+                    }
+                }.disabled(model.studioState.busy || model.importing || model.librarySaving)
+                if model.noteEditingActive {
+                    VStack(spacing:6) {
+                        Text("Tap falling notes to correct the Original arrangement.").font(.caption).foregroundStyle(muted)
+                        HStack(spacing:14) {
+                            Button("Select nearest note") { editedNote=model.nearestEditableNote() }
+                                .font(.caption.weight(.semibold))
+                            if model.noteReviewCount>0 {
+                                Button {
+                                    editedNote=model.nextReviewNote()
+                                } label: {
+                                    Label("Review next • \(model.noteReviewCount)",systemImage:"exclamationmark.diamond")
+                                }
+                                .font(.caption.weight(.semibold)).foregroundStyle(.orange)
+                            }
+                        }.tint(accent)
+                    }
+                }
+                NativeGuidedPracticePanel(model:model)
+                    .disabled(model.studioState.busy || model.importing || model.librarySaving)
+                Button(model.librarySaving ? "Saving…" : (model.currentLibraryID == nil ? "Save to Library":"Update Library Piece")) {
+                    model.saveLibraryPiece()
+                }.buttonStyle(StudioButtonStyle()).disabled(!model.canSaveLibraryPiece)
             } else {EmptyStudioCard(piano:true)}
+        }
+        .sheet(item:$editedNote) { selection in
+            NativeNoteEditor(selection:selection,lessonDuration:p.duration,commit:{ selection,replacement in
+                model.applyNoteEdit(selection,replacement:replacement)
+            })
         }
     }
     private func legend(_ label:String,color:Color,active:Bool)->some View{
@@ -652,6 +707,8 @@ private func pianoLayout(_ notes:[NativePianoNote],width:CGFloat,height:CGFloat)
 private struct NativePianoRoll: View {
     let state:NativePianoState
     let notes:[NativePianoNote]
+    let editingNotes:Bool
+    let noteSelected:(Int)->Void
     let keyPlayed:(Int)->Void
     @State private var lastKey:Int?=nil
     private let fallingNotesHeight: CGFloat = 132
@@ -676,16 +733,26 @@ private struct NativePianoRoll: View {
                         ctx.draw(Text(timeText(Double(t))).font(.system(size:10)).foregroundStyle(muted),at:CGPoint(x:5,y:max(8,y-6)),anchor:.leading)
                     }
                 }
-                for note in notes where (state.hand=="B"||state.hand==note.h) && note.t<=pos+ahead && note.t+note.d>=pos {
-                    guard let k=layout.first(where:{$0.n==note.n}) else{continue}
-                    let top=max(0,size.height*(1-CGFloat((note.t+note.d-pos)/ahead)))
-                    let bottom=min(size.height,size.height*(1-CGFloat((note.t-pos)/ahead)))
-                    if bottom>top {
-                        let rect=CGRect(x:k.rect.minX+0.7,y:top,width:max(1,k.rect.width-1.4),height:max(1,bottom-top))
-                        ctx.fill(Path(rect),with:.color((note.h=="L" ? leftTint:accent).opacity(note.t<=pos+0.04 ? 1:0.84)))
+                for note in notes {
+                    guard let rect=noteRect(note,layout:layout,size:size) else { continue }
+                    ctx.fill(Path(rect),with:.color((note.h=="L" ? leftTint:accent).opacity(note.t<=pos+0.04 ? 1:0.84)))
+                    if editingNotes && NativeNoteEditing.shouldReview(note) {
+                        ctx.stroke(Path(rect),with:.color(.orange),lineWidth:1.6)
                     }
                 }
-            }.frame(height:fallingNotesHeight).accessibilityLabel("Falling piano notes")
+            }
+            .frame(height:fallingNotesHeight)
+            .overlay {
+                if editingNotes {
+                    GeometryReader { proxy in
+                        Color.clear.contentShape(Rectangle())
+                            .gesture(SpatialTapGesture().onEnded { tap in
+                                if let index=hitNote(tap.location,size:proxy.size) { noteSelected(index) }
+                            })
+                    }.accessibilityHidden(true)
+                }
+            }
+            .accessibilityLabel(editingNotes ? "Falling notes. Tap a note or use Select nearest note to edit." : "Falling piano notes")
             Rectangle().fill(accent).frame(height:1.5)
             GeometryReader { proxy in
                 let layout=pianoLayout(notes,width:proxy.size.width,height:proxy.size.height)
@@ -723,6 +790,29 @@ private struct NativePianoRoll: View {
         // true black studio behind it. Preserve full opacity at the strike
         // line and keyboard; the timing horizon and note geometry are unchanged.
         .mask { PianoRollTopFade() }
+    }
+    private func noteRect(_ note:NativePianoNote,layout:[PianoKeyLayout],size:CGSize)->CGRect? {
+        let pos=state.position,ahead=2.0*162/205
+        guard (state.hand=="B" || state.hand==note.h), note.t<=pos+ahead, note.end>=pos,
+              let k=layout.first(where:{$0.n==note.n}) else { return nil }
+        let top=max(0,size.height*(1-CGFloat((note.end-pos)/ahead)))
+        let bottom=min(size.height,size.height*(1-CGFloat((note.t-pos)/ahead)))
+        guard bottom>top else { return nil }
+        return CGRect(x:k.rect.minX+0.7,y:top,width:max(1,k.rect.width-1.4),height:max(1,bottom-top))
+    }
+    private func hitNote(_ point:CGPoint,size:CGSize)->Int? {
+        let layout=pianoLayout(notes,width:size.width,height:keyboardHeight)
+        // Canvas paints in array order. Select the topmost drawn rectangle
+        // by original source index, even when adjacent notes share pitch.
+        for i in notes.indices.reversed() {
+            if let rect=noteRect(notes[i],layout:layout,size:size),rect.contains(point) { return i }
+        }
+        // Make a very short note selectable, only when no visible rect was hit.
+        for i in notes.indices.reversed() {
+            if let rect=noteRect(notes[i],layout:layout,size:size),
+               rect.insetBy(dx:0,dy:-5).contains(point) { return i }
+        }
+        return nil
     }
 }
 

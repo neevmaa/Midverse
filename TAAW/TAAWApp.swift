@@ -22,6 +22,7 @@ struct StudioView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var importRequest: ImportKind?
     @State private var showAbout = false
+    @State private var showLibrary = false
     @State private var showPhotos = false
     @State private var selectedVideo: PhotosPickerItem?
     @State private var showRestart = false
@@ -113,9 +114,11 @@ struct StudioView: View {
                         Button { importRequest = .midi } label: { Label("Open MIDI", systemImage: "pianokeys") }
                         Button { showPhotos = true } label: { Label("Open Photos", systemImage: "photo.on.rectangle") }
                         Button { importRequest = .audio } label: { Label("Open Files", systemImage: "waveform") }
+                        Divider()
+                        Button { showLibrary = true } label: { Label("Music Library", systemImage: "music.note.list") }
                     } label: { Label("Import", systemImage: "folder") }
                     .menuOrder(.fixed)
-                    .disabled(!model.ready || model.importing || model.studioState.busy)
+                    .disabled(!model.ready || model.importing || model.studioState.busy || model.librarySaving)
                     .accessibilityLabel("Import audio, video, MIDI or sheet music")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
@@ -142,7 +145,7 @@ struct StudioView: View {
                 activeIconName = UIApplication.shared.alternateIconName
             }
             .onChange(of: scenePhase) { _, phase in
-                if phase == .background { model.command("stop") }
+                if phase == .background { model.command("stop"); model.checkpointLibraryProgress(force:true) }
                 if phase == .active { activeIconName = UIApplication.shared.alternateIconName }
             }
             .photosPicker(isPresented: $showPhotos, selection: $selectedVideo, matching: .any(of: [.images, .videos]), preferredItemEncoding: .current)
@@ -164,6 +167,7 @@ struct StudioView: View {
                     .presentationDetents([.medium, .large])
             }
             .sheet(isPresented: $showAbout) { AboutStudio() }
+            .sheet(isPresented: $showLibrary) { NativeMusicLibraryView(model:model) }
             .alert("M I D I V E R S E", isPresented: Binding(get: { model.notice != nil }, set: { if !$0 { model.notice = nil } })) {
                 Button("OK", role: .cancel) { model.notice = nil }
             } message: { Text(model.notice ?? "") }
@@ -373,8 +377,8 @@ struct AboutStudio: View {
                     Label("No server processing or paid API", systemImage: "lock.shield")
                 }
                 Section("Practice") {
-                    Text("Import audio or video from Files, video from Photos, or MIDI. Video audio is extracted locally. Select a passage, then convert it. Practice each hand, change speed, and drag the loop handles.")
-                    Text("Export WAV or MIDI with the buttons in the studio. The system share sheet lets you save the file to Files.")
+                    Text("Import audio or video from Files, video from Photos, or MIDI. Video audio is extracted locally. Select a passage, then convert it. Practice each hand, change speed, and drag the loop handles. Open Edit notes to fix the original MIDI. Guided practice waits for the correct note group; connect a USB or Bluetooth MIDI keyboard or use the on-screen keys.")
+                    Text("Export WAV or MIDI with the buttons in the studio. The system share sheet lets you save the file to Files. Save to Library keeps your imported and processed files, current transcription and practice position on this device. Open Music Library from the folder menu to resume.")
                     Text("Long recordings can use significant memory; keep the app open and use shorter passages if iOS stops the engine.")
                 }
                 Section("Design") {

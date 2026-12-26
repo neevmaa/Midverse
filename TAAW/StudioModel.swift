@@ -105,6 +105,12 @@ private final class ProcessingCancellation: @unchecked Sendable {
     @Published var importing=false
     @Published var importStatus="Opening file…"
     @Published var sheetImportCancellable=false
+    @Published var guidedPractice=NativePracticeSession()
+    @Published var midiInputStatus="No MIDI keyboard · on-screen keys also work"
+    private var guidedMIDI:NativeGuidedMIDIInput?
+    @Published private(set) var libraryItems:[NativeLibraryEntry]=[]
+    @Published private(set) var currentLibraryID:UUID?
+    @Published private(set) var librarySaving=false
 
     private var sourceURL:URL?, sourceFolder:URL?, karaokeURL:URL?, midiURL:URL?
     private var sourcePlayer:AVAudioPlayer?, karaokePlayer:AVAudioPlayer?
@@ -121,6 +127,139 @@ private final class ProcessingCancellation: @unchecked Sendable {
     private var lastPrefetch=0.0
     private var interruptedObserver:NSObjectProtocol?
     private var started=false
+    private var libraryStore:NativeMusicLibraryStore?
+    private var originalImportedURL:URL?, originalImportedFolder:URL?, libraryWorkingFolder:URL?
+    private var lastLibraryProgress:NativeLibraryProgress?
+    private var lastLibraryCheckpointTime=0.0
+
+    // Note editing operates on the Original lesson, not an arranged octave.
+    @Published private(set) var noteEditingActive = false
+    @Published private(set) var canUndoNoteEdit = false
+    private var noteEditorRevision = UUID()
+    private var noteEditorHistory: [NativeLesson] = []
+    private var noteReviewCursor = -1
+
+    var noteReviewCount: Int {
+        lesson?.notes.filter(NativeNoteEditing.shouldReview).count ?? 0
+    }
+    func beginNoteEditing() {
+        guard ready, !importing, !studioState.busy, !librarySaving, lesson != nil else { return }
+        stopAll()
+        if pianoState.level != "original" { setDifficulty("original") }
+        guard pianoState.level == "original" else { return }
+        noteReviewCursor = -1
+        noteEditingActive = true
+        pianoState.status = "Editing · tap a falling note"
+    }
+    func endNoteEditing() {
+        guard noteEditingActive else { return }
+        noteEditingActive = false
+        if pianoState.loaded && !pianoState.playing {
+            pianoState.status = "Paused · " + formatTime(pianoState.position)
+        }
+    }
+    func resetNoteEditor() {
+        noteEditorRevision = UUID()
+        noteEditingActive = false
+        noteEditorHistory.removeAll()
+        canUndoNoteEdit = false
+        noteReviewCursor = -1
+    }
+    func noteSelectionForEditing(_ index: Int) -> NativeNoteSelection? {
+        guard noteEditingActive, !importing, !studioState.busy, !librarySaving, pianoState.level == "original",
+              let lesson, lesson.notes.indices.contains(index), pianoNotes.indices.contains(index),
+              lesson.notes[index] == pianoNotes[index] else { return nil }
+        return NativeNoteSelection(index: index, revision: noteEditorRevision, note: lesson.notes[index])
+    }
+    func nextReviewNote() -> NativeNoteSelection? {
+        guard noteEditingActive, let lesson else { return nil }
+        let candidates = lesson.notes.indices.filter { NativeNoteEditing.shouldReview(lesson.notes[$0]) }
+        guard let index = candidates.first(where: { $0 > noteReviewCursor }) ?? candidates.first,
+              let selection = noteSelectionForEditing(index) else { return nil }
+        noteReviewCursor = index
+        // Place the selected note within the visible falling-note window.
+        setPosition(max(0, selection.note.t - 0.55))
+        return selection
+    }
+    func nearestEditableNote() -> NativeNoteSelection? {
+        guard noteEditingActive, let lesson else { return nil }
+        let notes = lesson.notes
+        let pos = pianoState.position
+        let available = notes.indices.filter {
+            (pianoState.hand == "B" || notes[$0].h == pianoState.hand)
+        }
+        let index = available.first(where: { notes[$0].t >= pos - 0.000001 })
+            ?? available.last
+        guard let index, let selection = noteSelectionForEditing(index) else { return nil }
+        setPosition(max(0, selection.note.t - 0.55))
+        return selection
+    }
+    func applyNoteEdit(_ selection: NativeNoteSelection, replacement: NativePianoNote?) -> String? {
+        guard noteEditingActive, !importing, !studioState.busy, !librarySaving, pianoState.level == "original",
+              selection.revision == noteEditorRevision, let previous = lesson else {
+            return "The piece changed. Close this editor and select the note again."
+        }
+        do {
+            let changed = try NativeNoteEditing.revised(previous, index: selection.index,
+                                                        expected: selection.note, replacing: replacement)
+            if changed.notes == previous.notes { return nil }
+            try commitEditedLesson(changed)
+            noteEditorHistory.append(previous)
+            if noteEditorHistory.count > 12 { noteEditorHistory.removeFirst(noteEditorHistory.count-12) }
+            canUndoNoteEdit = true
+            pianoState.status = "Note corrected · original updated"
+            noteEditorDidCommit()
+            return nil
+        } catch { return error.localizedDescription }
+    }
+    func undoNoteEdit() {
+        guard !importing, !studioState.busy, !librarySaving, let previous = noteEditorHistory.last else { return }
+        do {
+            try commitEditedLesson(previous)
+            noteEditorHistory.removeLast()
+            canUndoNoteEdit = !noteEditorHistory.isEmpty
+            pianoState.status = "Correction undone"
+            noteEditorDidCommit()
+        } catch { notice = "Cannot undo note correction: \(error.localizedDescription)" }
+    }
+    private func commitEditedLesson(_ value: NativeLesson) throws {
+        // Stage and atomically write first; the old lesson and working file are
+        // retained if disk space or file creation fails.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("Midiverse-MIDI-"+UUID().uuidString,isDirectory:true)
+        let base = String(URL(fileURLWithPath:value.name).lastPathComponent.prefix(100))
+        let file = dir.appendingPathComponent((base.isEmpty ? "Piece" : base)+"-edited.mid")
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try NativeMIDI.write(value).write(to: file, options: .atomic)
+        } catch {
+            try? FileManager.default.removeItem(at: dir)
+            throw error
+        }
+        stopAll()
+        if let old = midiURL, old.deletingLastPathComponent().lastPathComponent.hasPrefix("Midiverse-MIDI-") {
+            try? FileManager.default.removeItem(at: old.deletingLastPathComponent())
+        }
+        midiURL = file
+        studioState.canSaveMidi = true
+        lesson = value
+        guidedPractice=NativePracticeSession()
+        arrangements = ["original": value.notes]
+        pianoNotes = value.notes
+        pianoState.level = "original"
+        pianoState.revision += 1
+        pianoState.details = "\(value.notes.count) notes · manually reviewed source"
+        noteEditorRevision = UUID()
+        noteReviewCursor = -1
+        setPosition(pianoState.position)
+    }
+    private func noteEditorDidCommit() {
+        persistLibraryLessonIfSaved()
+    }
+    func exportEditedMidi() {
+        guard !importing, !studioState.busy, let midiURL else { return }
+        export(midiURL)
+    }
+
 
     func start(){
         guard !started else{return};started=true;failure=nil
@@ -128,6 +267,8 @@ private final class ProcessingCancellation: @unchecked Sendable {
             _=try assetURL("dettato/transcriber.onnx");_=try assetURL("separator/vocals.onnx");_=try assetURL("grand/manifest.json")
             try AVAudioSession.sharedInstance().setCategory(.playback,mode:.default)
             ready=true
+            connectGuidedMIDI()
+            refreshLibrary()
             tabHaptic.prepare()
             timer=Timer(timeInterval:0.016,repeats:true){[weak self] _ in
                 Task{@MainActor in self?.tick()}
@@ -141,10 +282,10 @@ private final class ProcessingCancellation: @unchecked Sendable {
         }catch{failure=error.localizedDescription}
     }
     func retry(){
-        guard !studioState.busy,!importing else{processing?.cancel();notice="Cancel processing before restarting.";return}
-        stopAll();grand.release();cleanupWorkingFiles()
+        guard !studioState.busy,!importing,!librarySaving else{processing?.cancel();notice="Wait for the current task before restarting.";return}
+        stopAll();checkpointLibraryProgress(force:true);detachLibrarySession();grand.release();cleanupWorkingFiles();resetNoteEditor()
         lesson=nil;arrangements=[:];beatGrid=[];wavePeaks=[];pianoNotes=[]
-        studioState=NativeStudioState();pianoState=NativePianoState();selectedTab = .studio
+        studioState=NativeStudioState();pianoState=NativePianoState();guidedPractice=NativePracticeSession();selectedTab = .studio
         ready=true;failure=nil
     }
     private func cleanupWorkingFiles(){
@@ -152,23 +293,29 @@ private final class ProcessingCancellation: @unchecked Sendable {
         if let folder=sourceFolder{try? FileManager.default.removeItem(at:folder)}
         if let url=karaokeURL{try? FileManager.default.removeItem(at:url.deletingLastPathComponent())}
         if let url=midiURL{try? FileManager.default.removeItem(at:url.deletingLastPathComponent())}
+        if let folder=originalImportedFolder{try? FileManager.default.removeItem(at:folder)}
+        if let folder=libraryWorkingFolder{try? FileManager.default.removeItem(at:folder)}
         sourceURL=nil;sourceFolder=nil;karaokeURL=nil;midiURL=nil
+        originalImportedURL=nil;originalImportedFolder=nil;libraryWorkingFolder=nil
     }
     func selectTab(_ tab:StudioTab){
         guard ready,tab != selectedTab else{return}
         // Update selection and deliver one soft system selection tick immediately.
         selectedTab=tab
+        if tab != .piano { endNoteEditing() }
         tabHaptic.selectionChanged()
         tabHaptic.prepare()
         // Avoid synchronously stopping dozens of unused audio nodes and
         // publishing redundant playback state on every idle tab switch.
-        if pianoState.playing || pianoState.loading || studioState.sourcePlaying ||
+        if guidedPractice.isActive || pianoState.playing || pianoState.loading || studioState.sourcePlaying ||
             studioState.karaokePlaying || grand.hasPendingVoices {
             stopAll()
         }
+        checkpointLibraryProgress(force:true)
     }
     func importPhotoMedia(_ item:PhotosPickerItem){
-        guard ready,!importing,!studioState.busy else{return}
+        guard ready,!importing,!studioState.busy,!librarySaving else{return}
+        checkpointLibraryProgress(force:true)
         let isImage=item.supportedContentTypes.contains(where:{$0.conforms(to:.image)})
         importing=true;importStatus=isImage ? "Loading sheet photo…":"Loading video from Photos…"
         Task{
@@ -204,8 +351,8 @@ private final class ProcessingCancellation: @unchecked Sendable {
         return(duration,peaks.map{$0/maxPeak})
     }
     func importFile(_ source:URL,as kind:ImportKind,temporaryFolder:URL?=nil){
-        guard ready,!importing,!studioState.busy else{notice="Please wait for the current task to finish.";return}
-        stopAll();importing=true;importStatus="Opening file…"
+        guard ready,!importing,!studioState.busy,!librarySaving else{notice="Please wait for the current task to finish.";return}
+        stopAll();checkpointLibraryProgress(force:true);importing=true;importStatus="Opening file…"
         let name=source.lastPathComponent
         let type=UTType(filenameExtension:source.pathExtension)
         let isSheet=kind == .sheet || type?.conforms(to:.image)==true || type?.conforms(to:.pdf)==true || ["pdf","jpg","jpeg","png","heic","heif","tiff","tif","bmp","webp"].contains(source.pathExtension.lowercased())
@@ -220,30 +367,56 @@ private final class ProcessingCancellation: @unchecked Sendable {
                     let progress:(String)->Void={[weak self] message in
                         DispatchQueue.main.async{guard let self,self.processing===cancellation,!cancellation.cancelled() else{return};self.importStatus=message}
                     }
-                    let result=try await Task.detached(priority:.userInitiated){()->(NativeSheetResult,URL) in
+                    let result=try await Task.detached(priority:.userInitiated){()->(NativeSheetResult,URL,URL) in
                         let scoped=source.startAccessingSecurityScopedResource();defer{if scoped{source.stopAccessingSecurityScopedResource()};if let temporaryFolder{try? FileManager.default.removeItem(at:temporaryFolder)}}
                         let scan=try NativeSheetReader.read(source,cancel:cancellation.cancelled,progress:progress)
                         if cancellation.cancelled(){throw CancellationError()}
                         let folder=FileManager.default.temporaryDirectory.appendingPathComponent("Midiverse-MIDI-"+UUID().uuidString,isDirectory:true)
                         try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
                         let midi=folder.appendingPathComponent(source.deletingPathExtension().lastPathComponent+"-sheet.mid")
-                        do{try NativeMIDI.write(scan.lesson).write(to:midi);return(scan,midi)}
-                        catch{try? FileManager.default.removeItem(at:folder);throw error}
+                        let originalFolder=FileManager.default.temporaryDirectory.appendingPathComponent("Midiverse-Original-"+UUID().uuidString,isDirectory:true)
+                        do{
+                            try NativeMIDI.write(scan.lesson).write(to:midi)
+                            try FileManager.default.createDirectory(at:originalFolder,withIntermediateDirectories:true)
+                            let original=originalFolder.appendingPathComponent(name);try FileManager.default.copyItem(at:source,to:original)
+                            return(scan,midi,original)
+                        }catch{
+                            try? FileManager.default.removeItem(at:folder);try? FileManager.default.removeItem(at:originalFolder);throw error
+                        }
                     }.value
-                    if cancellation.cancelled(){try? FileManager.default.removeItem(at:result.1.deletingLastPathComponent());throw CancellationError()}
-                    cleanupWorkingFiles();wavePeaks=[];studioState=NativeStudioState()
+                    if cancellation.cancelled(){
+                        try? FileManager.default.removeItem(at:result.1.deletingLastPathComponent())
+                        try? FileManager.default.removeItem(at:result.2.deletingLastPathComponent());throw CancellationError()
+                    }
+                    detachLibrarySession();cleanupWorkingFiles();wavePeaks=[];studioState=NativeStudioState()
+                    originalImportedURL=result.2;originalImportedFolder=result.2.deletingLastPathComponent()
+                    sourceName=result.0.lesson.name
                     midiURL=result.1;studioState.canSaveMidi=true;studioState.status=result.0.summary
                     loadLesson(result.0.lesson)
                     pianoState.status=result.0.summary
                     selectedTab = .piano
                     notice=result.0.warning
                 }else if kind == .midi || ["mid","midi"].contains(source.pathExtension.lowercased()){
-                    let result=try await Task.detached(priority:.userInitiated){
+                    let result=try await Task.detached(priority:.userInitiated){()->(NativeLesson,URL,URL) in
                         let scoped=source.startAccessingSecurityScopedResource();defer{if scoped{source.stopAccessingSecurityScopedResource()};if let temporaryFolder{try? FileManager.default.removeItem(at:temporaryFolder)}}
-                        return try NativeMIDI.read(Data(contentsOf:source),name:source.deletingPathExtension().lastPathComponent)
+                        let bytes=try Data(contentsOf:source)
+                        let lesson=try NativeMIDI.read(bytes,name:source.deletingPathExtension().lastPathComponent)
+                        let originalFolder=FileManager.default.temporaryDirectory.appendingPathComponent("Midiverse-Original-"+UUID().uuidString,isDirectory:true)
+                        let midiFolder=FileManager.default.temporaryDirectory.appendingPathComponent("Midiverse-MIDI-"+UUID().uuidString,isDirectory:true)
+                        do{
+                            try FileManager.default.createDirectory(at:originalFolder,withIntermediateDirectories:true)
+                            try FileManager.default.createDirectory(at:midiFolder,withIntermediateDirectories:true)
+                            let original=originalFolder.appendingPathComponent(name),midi=midiFolder.appendingPathComponent(name)
+                            try bytes.write(to:original);try bytes.write(to:midi)
+                            return(lesson,midi,original)
+                        }catch{
+                            try? FileManager.default.removeItem(at:originalFolder);try? FileManager.default.removeItem(at:midiFolder);throw error
+                        }
                     }.value
-                    if let midiURL{try? FileManager.default.removeItem(at:midiURL.deletingLastPathComponent())}
-                    midiURL=nil;studioState.canSaveMidi=false;loadLesson(result);studioState.status="MIDI loaded · \(result.notes.count) notes.";selectedTab = .piano
+                    detachLibrarySession();cleanupWorkingFiles();wavePeaks=[];studioState=NativeStudioState()
+                    midiURL=result.1;originalImportedURL=result.2;originalImportedFolder=result.2.deletingLastPathComponent()
+                    sourceName=result.0.name
+                    studioState.canSaveMidi=true;loadLesson(result.0);studioState.status="MIDI loaded · \(result.0.notes.count) notes.";selectedTab = .piano
                 }else{
                     let result=try await Task.detached(priority:.userInitiated){()->(URL,URL,String,Double,[Double]) in
                         let scoped=source.startAccessingSecurityScopedResource();defer{if scoped{source.stopAccessingSecurityScopedResource()};if let temporaryFolder{try? FileManager.default.removeItem(at:temporaryFolder)}}
@@ -266,10 +439,19 @@ private final class ProcessingCancellation: @unchecked Sendable {
                             return(audio,folder,isVideo ? audio.lastPathComponent:name,description.0,description.1)
                         }catch{try? FileManager.default.removeItem(at:folder);throw error}
                     }.value
-                    // Keep the old source until the replacement was actually decoded.
-                    cleanupWorkingFiles()
+                    // Keep the old source and lesson until the replacement is playable.
+                    let player:AVAudioPlayer
+                    do{player=try AVAudioPlayer(contentsOf:result.0);player.prepareToPlay()}
+                    catch{try? FileManager.default.removeItem(at:result.1);throw error}
+                    detachLibrarySession();cleanupWorkingFiles()
+                    resetNoteEditor();guidedPractice=NativePracticeSession()
+                    lesson=nil;arrangements=[:];beatGrid=[];pianoNotes=[];pianoState=NativePianoState()
                     sourceURL=result.0;sourceFolder=result.1;sourceName=URL(fileURLWithPath:result.2).deletingPathExtension().lastPathComponent
-                    sourcePlayer=try AVAudioPlayer(contentsOf:result.0);sourcePlayer?.prepareToPlay()
+                    let originalCandidate=result.1.appendingPathComponent(name)
+                    if originalCandidate != result.0 && FileManager.default.fileExists(atPath:originalCandidate.path) {
+                        originalImportedURL=originalCandidate // retained encoded audio if native decoding required a WAV
+                    }
+                    sourcePlayer=player
                     wavePeaks=result.4;studioState=NativeStudioState()
                     studioState.loaded=true;studioState.name=result.2;studioState.duration=result.3;studioState.a=0;studioState.b=result.3
                     studioState.status="Drag the range handles, then remove vocals or convert audio to MIDI."
@@ -281,8 +463,16 @@ private final class ProcessingCancellation: @unchecked Sendable {
     }
     func command(_ name:String,_ a:Any=NSNull(),_ b:Any=NSNull(),_ which:String=""){
         guard ready else{return}
+        if librarySaving && name != "stop"{return}
         if studioState.busy && !["cancel","stop"].contains(name){return}
         if importing && name != "stop" && name != "cancel"{return}
+        defer{
+            if ["difficulty","pianoPlay","hand","loop","stop","sourcePlay","karaokePlay","sourceStart","sourceEnd"].contains(name){
+                checkpointLibraryProgress(force:true)
+            }else if ["sourceRange","sourceSeek","karaokeSeek","seek","speed","loopRange"].contains(name){
+                checkpointLibraryProgress()
+            }
+        }
         func number(_ value:Any)->Double?{if let n=value as? Double,n.isFinite{return n};if let n=value as? Int{return Double(n)};return nil}
         switch name{
         case "sourceRange":if let a=number(a),let b=number(b){setSourceRange(a,b)}
@@ -311,8 +501,8 @@ private final class ProcessingCancellation: @unchecked Sendable {
         case "pianoPlay":togglePiano()
         case "seek":if let t=number(a){seekPiano(t)}
         case "speed":if let speed=number(a){setSpeed(speed)}
-        case "hand":if let hand=a as? String,["B","L","R"].contains(hand){pianoState.hand=hand;grand.stopVoices();resetSchedule()}
-        case "loop":pianoState.loop.toggle();if pianoState.loop && (pianoState.position<pianoState.lo || pianoState.position>=pianoState.hi){seekPiano(pianoState.lo)}
+        case "hand":if let hand=a as? String,["B","L","R"].contains(hand),hand != pianoState.hand{stopGuidedPractice();guidedPractice=NativePracticeSession();pianoState.hand=hand;grand.stopVoices();resetSchedule()}
+        case "loop":stopGuidedPractice();pianoState.loop.toggle();if pianoState.loop && (pianoState.position<pianoState.lo || pianoState.position>=pianoState.hi){seekPiano(pianoState.lo)}
         case "loopRange":
             if let a=number(a),let b=number(b),pianoState.loaded{
                 pausePiano();let minLength=min(0.1,pianoState.duration)
@@ -322,7 +512,7 @@ private final class ProcessingCancellation: @unchecked Sendable {
                 pianoState.status="Loop preview · "+String(format:"%.2fs",pianoState.position)
             }
         case "key":
-            if let p=number(a),p>=21 && p<=108{tapKey(Int(p))}
+            if let p=number(a),p>=21 && p<=108{if guidedPractice.isActive{guidedPracticePress(Int(p))};tapKey(Int(p))}
         default:break
         }
     }
@@ -351,6 +541,7 @@ private final class ProcessingCancellation: @unchecked Sendable {
     }
     private func stopAll(){
         pausePiano();sourcePlayer?.pause();karaokePlayer?.pause();studioState.sourcePlaying=false;studioState.karaokePlaying=false
+        checkpointLibraryProgress(force:true)
     }
     private func process(separate:Bool,karaoke:Bool){
         guard !studioState.busy,let url=karaoke ? karaokeURL:sourceURL else{return}
@@ -362,6 +553,7 @@ private final class ProcessingCancellation: @unchecked Sendable {
             DispatchQueue.main.async{guard let self,self.processing===cancellation,!cancellation.cancelled() else{return};self.studioState.status=message}
         }
         Task{
+            var succeeded=false
             do{
                 if separate{
                     let output=try await Task.detached(priority:.userInitiated){
@@ -407,10 +599,12 @@ private final class ProcessingCancellation: @unchecked Sendable {
                     studioState.status="MIDI ready · \(result.0.notes.count) source notes · Original performance."
                     selectedTab = .piano
                 }
+                succeeded=true
             }catch{
                 studioState.status=cancellation.cancelled() || error is CancellationError ? "Processing cancelled.":"Processing could not finish: "+error.localizedDescription
             }
             if processing===cancellation{processing=nil;studioState.busy=false;studioState.canCancel=false}
+            if succeeded,currentLibraryID != nil{saveLibraryPiece()}
         }
     }
     private func export(_ url:URL){
@@ -423,13 +617,16 @@ private final class ProcessingCancellation: @unchecked Sendable {
     }
     func cleanupExport(_ url:URL){if url.deletingLastPathComponent().lastPathComponent.hasPrefix("Midiverse-Export-"){try? FileManager.default.removeItem(at:url.deletingLastPathComponent())}}
     private func loadLesson(_ value:NativeLesson){
-        pausePiano();grand.release();lesson=value;beatGrid=value.beatGrid
+        resetNoteEditor()
+        pausePiano();guidedPractice=NativePracticeSession();grand.release();lesson=value;beatGrid=value.beatGrid
         arrangements=["original":value.notes];pianoNotes=value.notes;pianoState=NativePianoState();pianoState.loaded=true;pianoState.duration=value.duration;pianoState.hi=value.duration
         pianoState.level="original";pianoState.details=NativeArrangement.details(value.notes,level:"original");pianoState.status="Ready · grand piano";setPosition(0)
     }
     private func setDifficulty(_ level:String){
         guard let lesson,NativeArrangement.descriptions[level] != nil else{return}
+        if level != "original" { endNoteEditing() }
         pausePiano()
+        guidedPractice=NativePracticeSession()
         if arrangements[level]==nil{arrangements[level]=NativeArrangement.arrange(lesson,level:level)}
         guard let notes=arrangements[level],!notes.isEmpty else{pianoState.status="No playable notes for this arrangement.";return}
         pianoNotes=notes;pianoState.level=level;pianoState.revision+=1;pianoState.details=NativeArrangement.details(notes,level:level);resetSchedule()
@@ -446,17 +643,21 @@ private final class ProcessingCancellation: @unchecked Sendable {
         if pianoState.playing{grand.stopVoices();resetSchedule();pianoState.status="Playing · \(Int((speed*100).rounded()))%"}
     }
     private func seekPiano(_ t:Double){
+        stopGuidedPractice()
         let playing=pianoState.playing
         if playing{pausePiano()}
         pianoState.preview=false;setPosition(t)
         if playing{startPiano()}
     }
     private func pausePiano(){
+        stopGuidedPractice()
         playToken+=1;pianoState.playing=false;pianoState.loading=false;grand.stopVoices()
         if pianoState.loaded{pianoState.status="Paused · "+formatTime(pianoState.position)}
     }
     private func togglePiano(){if pianoState.playing || pianoState.loading{pausePiano()}else{startPiano()}}
     private func startPiano(){
+        stopGuidedPractice()
+        endNoteEditing()
         guard pianoState.loaded,!visibleNotes().isEmpty else{pianoState.status="No notes for this hand.";return}
         sourcePlayer?.pause();karaokePlayer?.pause();studioState.sourcePlaying=false;studioState.karaokePlaying=false
         if pianoState.position>=pianoState.duration-0.08 || pianoState.loop && (pianoState.position<pianoState.lo || pianoState.position>=pianoState.hi-0.06){setPosition(pianoState.loop ? pianoState.lo:0)}
@@ -471,17 +672,76 @@ private final class ProcessingCancellation: @unchecked Sendable {
             }catch{self.pianoState.status="Audio not ready · tap Play again"}
         }
     }
-    private func tapKey(_ n:Int){
+    private func tapKey(_ n:Int,velocity:Double=0.7){
         guard pianoState.loaded else{return}
         sourcePlayer?.pause();karaokePlayer?.pause()
-        let note=NativePianoNote(n:n,t:0,d:0.32,h:"R",v:0.7)
-        if grand.bank.cached(n,0.7) != nil{do{try grand.start();grand.tone(note,seconds:0.32)}catch{pianoState.status=error.localizedDescription}}
+        let velocity=bounded(velocity,0.05,1.0)
+        let note=NativePianoNote(n:n,t:0,d:0.32,h:"R",v:velocity)
+        if grand.bank.cached(n,velocity) != nil{do{try grand.start();grand.tone(note,seconds:0.32)}catch{pianoState.status=error.localizedDescription}}
         else{grand.bank.prepare([note],position:0){[weak self] result in
             guard let self,!self.studioState.busy else{return}
             if case .success=result{do{try self.grand.start();self.grand.tone(note,seconds:0.32)}catch{self.pianoState.status=error.localizedDescription}}
         }}
     }
+    func connectGuidedMIDI(){
+        if guidedMIDI==nil {
+            guidedMIDI=NativeGuidedMIDIInput(note:{[weak self] note,velocity in
+                guard let self,self.guidedPractice.isActive,self.selectedTab == .piano,
+                    !self.studioState.busy,!self.importing,!self.librarySaving else{return}
+                self.guidedPracticePress(note)
+                self.tapKey(note,velocity:Double(velocity)/127.0)
+            },status:{[weak self] value in
+                guard let self,self.midiInputStatus != value else{return}
+                self.midiInputStatus=value
+            })
+        }
+        guidedMIDI?.start()
+    }
+    func toggleGuidedPractice(){
+        if guidedPractice.isActive{stopGuidedPractice();grand.stopVoices();checkpointLibraryProgress(force:true)}
+        else{startGuidedPractice()}
+    }
+    func stopGuidedPractice(){
+        guard guidedPractice.isActive else{return}
+        guidedPractice.stop();pianoState.preview=false
+        if pianoState.loaded{pianoState.status="Practice paused · "+formatTime(pianoState.position)}
+    }
+    private func startGuidedPractice(){
+        guard ready,pianoState.loaded,!studioState.busy,!importing,!librarySaving,selectedTab == .piano else{return}
+        endNoteEditing();stopAll();connectGuidedMIDI()
+        let lower=pianoState.loop ? pianoState.lo:0
+        let upper=pianoState.loop ? pianoState.hi:pianoState.duration
+        let current=pianoState.position>=upper-0.01 || pianoState.position<lower ? lower:pianoState.position
+        guard guidedPractice.begin(notes:pianoNotes,hand:pianoState.hand,from:current,lower:lower,upper:upper,loop:pianoState.loop),
+              let position=guidedPractice.position else{pianoState.status="No notes for this practice range and hand.";return}
+        setPosition(position);pianoState.preview=true
+        pianoState.status="Guided practice · waiting for notes"
+        checkpointLibraryProgress(force:true)
+    }
+    private func setGuidedPosition(_ t:Double){
+        pianoState.position=bounded(t,0,pianoState.duration);anchorPosition=pianoState.position;anchorTime=CACurrentMediaTime();resetSchedule();updateMeasure()
+    }
+    private func guidedPracticePress(_ note:Int){
+        switch guidedPractice.press(note){
+        case .unchanged: break
+        case .step(let next):
+            setGuidedPosition(next);pianoState.preview=true
+            pianoState.status="Guided practice · waiting for notes"
+        case .finished(let end):
+            setGuidedPosition(end);pianoState.preview=false
+            pianoState.status="Guided practice complete"
+            checkpointLibraryProgress(force:true)
+        }
+    }
+    func practiceHardestPassage(){
+        guard ready,pianoState.loaded,!studioState.busy,!importing,!librarySaving,let range=guidedPractice.difficultRange else{return}
+        // Existing loop slider keeps its review range and seek semantics.
+        command("loopRange",range.lowerBound,range.upperBound,"start")
+        startGuidedPractice()
+    }
+
     private func tick(){
+        defer{checkpointLibraryProgress()}
         if studioState.sourcePlaying,let p=sourcePlayer{
             if !p.isPlaying || p.currentTime>=studioState.b-0.003{p.pause();p.currentTime=min(studioState.b,p.duration);studioState.sourcePlaying=false}
             studioState.sourcePosition=bounded(p.currentTime-studioState.a,0,max(0,studioState.b-studioState.a))
@@ -516,6 +776,153 @@ private final class ProcessingCancellation: @unchecked Sendable {
         }
         pianoState.pedal=lesson.pedals.contains(where:{$0.number==64}) ? (lesson.pedalValue(64,at:t)>=0.5 ? "Pedal down":"Pedal up"):""
     }
+
+    // MARK: - Local music library
+    var canSaveLibraryPiece:Bool{
+        ready && !librarySaving && !importing && !studioState.busy && (sourceURL != nil || lesson != nil)
+    }
+    private func musicLibrary()throws->NativeMusicLibraryStore{
+        if let libraryStore{return libraryStore}
+        let store=try NativeMusicLibraryStore();libraryStore=store;return store
+    }
+    func refreshLibrary(){
+        do{libraryItems=try musicLibrary().entries()}
+        catch{notice="Couldn't read Music Library: "+error.localizedDescription}
+    }
+    private func captureLibraryProgress()->NativeLibraryProgress{
+        NativeLibraryProgress(position:pianoState.position,speed:pianoState.speed,loop:pianoState.loop,
+            lo:pianoState.lo,hi:pianoState.hi,hand:pianoState.hand,level:pianoState.level,
+            sourceStart:studioState.a,sourceEnd:studioState.b,sourcePosition:studioState.sourcePosition,
+            karaokePosition:studioState.karaokePosition,tab:selectedTab.rawValue)
+    }
+    private func detachLibrarySession(){
+        currentLibraryID=nil;lastLibraryProgress=nil;lastLibraryCheckpointTime=0
+    }
+    // On pause, controls, tab change and background, commit a tiny checkpoint.
+    // During playback, at most every five seconds; never copy audio or write MIDI
+    // from the 60Hz playback timer.
+    func checkpointLibraryProgress(force:Bool=false){
+        guard let id=currentLibraryID,!librarySaving,!importing,!studioState.busy else{return}
+        let now=CACurrentMediaTime()
+        guard force || now-lastLibraryCheckpointTime>=5 else{return}
+        let p=captureLibraryProgress()
+        guard p != lastLibraryProgress else{return}
+        lastLibraryCheckpointTime=now
+        do{try musicLibrary().saveProgress(id:id,progress:p);lastLibraryProgress=p}
+        catch{if force{notice="Couldn't save practice position: "+error.localizedDescription}}
+    }
+    func saveLibraryPiece(){
+        guard canSaveLibraryPiece else{return}
+        stopAll()
+        let id=currentLibraryID ?? UUID(),p=captureLibraryProgress()
+        let title=(lesson?.name ?? sourceName).trimmingCharacters(in:.whitespacesAndNewlines)
+        let snapshot=NativeLibraryManifest(id:id,title:title.isEmpty ? "Untitled Piece":title,
+            sourceName:sourceName,sourceDisplayName:studioState.name,sourceDuration:studioState.duration,
+            wavePeaks:wavePeaks,karaokeRange:studioState.karaokeRange,lesson:lesson.map{NativeLibraryLesson($0)},
+            arrangements:arrangements,defaultProgress:p)
+        let files=NativeLibraryFiles(source:sourceURL,karaoke:karaokeURL,midi:midiURL,original:originalImportedURL,
+            generatedMIDI:midiURL==nil ? lesson.map{NativeMIDI.write($0)}:nil)
+        librarySaving=true
+        Task{
+            defer{librarySaving=false}
+            do{
+                let store=try musicLibrary()
+                try await Task.detached(priority:.utility){try store.save(snapshot,files:files)}.value
+                currentLibraryID=id;lastLibraryProgress=p;lastLibraryCheckpointTime=CACurrentMediaTime()
+                refreshLibrary()
+                if pianoState.loaded{pianoState.status="Saved to Music Library"}
+                if studioState.loaded{studioState.status="Saved to Music Library."}
+            }catch{notice="Couldn't save piece: "+error.localizedDescription}
+        }
+    }
+    // Called by the editor only after a committed edit/undo. Persist exact
+    // canonical lesson and a new current MIDI without copying source audio.
+    func persistLibraryLessonIfSaved(){
+        guard let id=currentLibraryID,let lesson,!librarySaving,!importing,!studioState.busy else{return}
+        let archived=NativeLibraryLesson(lesson),cache=arrangements,performance=NativeMIDI.write(lesson),p=captureLibraryProgress()
+        librarySaving=true
+        Task{
+            defer{librarySaving=false}
+            do{
+                let store=try musicLibrary()
+                try await Task.detached(priority:.utility){
+                    try store.saveLesson(id:id,lesson:archived,arrangements:cache,midi:performance,progress:p)
+                }.value
+                lastLibraryProgress=p;lastLibraryCheckpointTime=CACurrentMediaTime()
+                refreshLibrary()
+            }catch{notice="Couldn't save edited lesson: "+error.localizedDescription}
+        }
+    }
+    func openLibraryPiece(_ id:UUID)async throws{
+        guard ready,!librarySaving,!importing,!studioState.busy else{
+            throw NativeLibraryError.invalid("Wait for the current task to finish.")
+        }
+        stopAll();checkpointLibraryProgress(force:true)
+        importing=true;importStatus="Opening saved piece…"
+        defer{importing=false}
+        let store=try musicLibrary()
+        let loaded=try await Task.detached(priority:.userInitiated){try store.open(id)}.value
+        var installed=false
+        defer{if !installed{try? FileManager.default.removeItem(at:loaded.folder)}}
+        let m=loaded.manifest,p=loaded.progress
+        let restored=try m.lesson?.restored()
+        let source=try loaded.source.map{try AVAudioPlayer(contentsOf:$0)}
+        let karaoke=try loaded.karaoke.map{try AVAudioPlayer(contentsOf:$0)}
+        source?.prepareToPlay();karaoke?.prepareToPlay()
+        func number(_ value:Double,_ fallback:Double=0)->Double{value.isFinite ? value:fallback}
+
+        // Only after all assets decode successfully replace the current session.
+        detachLibrarySession();cleanupWorkingFiles();grand.release()
+        resetNoteEditor();guidedPractice=NativePracticeSession()
+        lesson=nil;arrangements=[:];beatGrid=[];pianoNotes=[];pianoState=NativePianoState();studioState=NativeStudioState()
+        libraryWorkingFolder=loaded.folder
+        sourceURL=loaded.source;sourceFolder=loaded.source?.deletingLastPathComponent();sourcePlayer=source
+        karaokeURL=loaded.karaoke;karaokePlayer=karaoke
+        midiURL=loaded.midi;originalImportedURL=loaded.original;originalImportedFolder=loaded.original?.deletingLastPathComponent()
+        sourceName=m.sourceName;wavePeaks=m.wavePeaks
+        if let source{
+            studioState.loaded=true;studioState.name=m.sourceDisplayName;studioState.duration=source.duration
+            let minimum=min(0.1,source.duration)
+            studioState.a=bounded(number(p.sourceStart),0,max(0,source.duration-minimum))
+            studioState.b=bounded(number(p.sourceEnd,source.duration),studioState.a+minimum,source.duration)
+            studioState.sourcePosition=bounded(number(p.sourcePosition),0,max(0,studioState.b-studioState.a))
+            source.currentTime=studioState.a+studioState.sourcePosition
+        }
+        if let karaoke{
+            studioState.karaoke=true;studioState.karaokeDuration=karaoke.duration;studioState.karaokeRange=m.karaokeRange
+            studioState.karaokePosition=bounded(number(p.karaokePosition),0,karaoke.duration)
+            karaoke.currentTime=studioState.karaokePosition
+        }
+        studioState.canSaveMidi=loaded.midi != nil
+        studioState.status="Opened from Music Library."
+        if let restored{
+            loadLesson(restored)
+            for (key,notes) in m.arrangements where key != "original" && NativeArrangement.descriptions[key] != nil &&
+                !notes.isEmpty && NativeLibraryLesson.valid(notes,duration:restored.duration){
+                arrangements[key]=notes
+            }
+            if NativeArrangement.descriptions[p.level] != nil,p.level != "original"{setDifficulty(p.level)}
+            pianoState.hand=["B","L","R"].contains(p.hand) ? p.hand:"B"
+            pianoState.speed=bounded(number(p.speed,1),0.25,1.25)
+            let minimum=min(0.1,pianoState.duration)
+            pianoState.lo=bounded(number(p.lo),0,max(0,pianoState.duration-minimum))
+            pianoState.hi=bounded(number(p.hi,pianoState.duration),pianoState.lo+minimum,pianoState.duration)
+            pianoState.loop=p.loop
+            setPosition(number(p.position))
+            pianoState.status="Resumed · "+formatTime(pianoState.position)
+        }
+        let requestedTab=StudioTab(rawValue:p.tab) ?? .studio
+        selectedTab=restored==nil ? .studio:(source==nil ? .piano:requestedTab)
+        installed=true;currentLibraryID=id;lastLibraryProgress=captureLibraryProgress();lastLibraryCheckpointTime=CACurrentMediaTime()
+        refreshLibrary()
+    }
+    func deleteLibraryPiece(_ id:UUID)throws{
+        guard !librarySaving,!importing,!studioState.busy else{throw NativeLibraryError.invalid("Wait for the current task to finish.")}
+        try musicLibrary().delete(id)
+        if currentLibraryID==id{detachLibrarySession()}
+        refreshLibrary()
+    }
+    // MARK: - Local music library end
     nonisolated private static func transcodeLocalAudio(_ input: URL, to output: URL) throws {
      let asset=AVURLAsset(url:input)
      guard let track=asset.tracks(withMediaType:.audio).first else { throw CocoaError(.fileReadCorruptFile) }

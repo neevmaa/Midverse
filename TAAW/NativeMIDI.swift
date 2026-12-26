@@ -8,6 +8,7 @@ struct NativePianoNote: Codable, Equatable {
     var v:Double=0.65
     var role:String=""
     var sourceId:Int = -1
+    var modelOnsetScore:Double? = nil
     var end:Double{t+d}
 }
 struct NativeTempo: Equatable {
@@ -100,7 +101,7 @@ struct NativeLesson {
         return result
     }
     static func transcribed(_ notes:[DetectedNote],pedals:[NativePedal],duration:Double,name:String,tempos:[NativeTempo],meters:[NativeMeter])->NativeLesson{
-        var source=notes.filter{$0.pitch>=21 && $0.pitch<=108 && $0.start>=0 && $0.duration>0 && $0.start<duration}.map{NativePianoNote(n:$0.pitch,t:$0.start,d:min($0.duration,duration-$0.start),h:"",v:$0.amplitude)}
+        var source=notes.filter{$0.pitch>=21 && $0.pitch<=108 && $0.start>=0 && $0.duration>0 && $0.start<duration}.map{NativePianoNote(n:$0.pitch,t:$0.start,d:min($0.duration,duration-$0.start),h:"",v:$0.amplitude,modelOnsetScore:($0.confidence.isFinite && (0.0...1.0).contains($0.confidence)) ? $0.confidence:nil)}
         let hands=handAssignments(source)
         for i in source.indices{source[i].h=hands[i]}
         return NativeLesson(notes:source,pedals:pedals,duration:duration,tempos:tempos,meters:meters,name:name)

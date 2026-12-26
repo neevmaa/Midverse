@@ -1,4 +1,8 @@
-# MIDIVERSE 3.0.13 — native iOS / iPadOS
+# MIDIVERSE 3.0.17 — native iOS / iPadOS
+
+3.0.17 adds three native, offline tools: the original-note editor (pitch, duration, velocity, hand, delete, undo and corrected MIDI export; orange marks are weaker raw model evidence, not probabilities); guided USB/Bluetooth MIDI practice and on-screen keys (wait for the current chord, track mistakes and repeat the hardest passage); and a private on-device Music Library with saved original audio, karaoke, sheet/MIDI originals, exact canonical performance, arrangements and practice playhead. Save a piece from Studio or Piano and reopen it from the folder menu. The app does not upload your music.
+
+Run `bash Scripts/check-editor.sh`, `bash Scripts/check-library.sh` and the `PracticeTests` command in the iOS build workflow for synthetic note, local storage and MIDI message regressions.
 
 3.0.13 adds a direct offline vector notation reader for supported PDF scores with embedded SMuFL symbols. Positions of noteheads, clefs, stems, beams, flags, rests, accidentals and meter are decoded against the drawn staves; both hands must agree with the written bar durations. Optical recognition remains for photographs and unsupported layouts, with stronger rejection of inconsistent results. Complex phrasing and expression still require review.
 

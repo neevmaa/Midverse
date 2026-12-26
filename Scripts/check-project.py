@@ -6,7 +6,7 @@ app=root/'TAAW'
 project=(root/'TAAW.xcodeproj/project.pbxproj').read_text()
 info=plistlib.loads((app/'Info.plist').read_bytes())
 assert info['CFBundleDisplayName']=='Midiverse'
-assert info['CFBundleShortVersionString']=='3.0.16' and info['CFBundleVersion']=='41'
+assert info['CFBundleShortVersionString']=='3.0.17' and info['CFBundleVersion']=='42'
 assert 'NSAppTransportSecurity' not in info
 ids=re.findall(r'^\s*([A-F0-9]{24})\b[^\n]*?=\s*\{isa\s*=',project,re.M)
 assert len(ids)==len(set(ids)) and set(ids)==set(re.findall(r'\b[A-F0-9]{24}\b',project))
@@ -14,7 +14,7 @@ assert 'WebApp' not in project and 'NativeAssets' in project
 for p in app.glob('*.swift'):
  s=p.read_text();assert 'import WebKit' not in s and 'WKWebView' not in s and 'evaluateJavaScript' not in s,p
 assert not any(p.suffix.lower() in ['.js','.mjs','.html','.wasm'] for p in (app/'NativeAssets').rglob('*') if p.is_file())
-for n in ['NativeTensorRunner.m','NativeSignal.swift','NativeInference.swift','NativeMIDI.swift','NativeRhythm.swift','NativeArrangement.swift','NativeGrand.swift','NativeStudioViews.swift','StudioModel.swift','DettatoRunner.m']:
+for n in ['NativeTensorRunner.m','NativeSignal.swift','NativeInference.swift','NativeMIDI.swift','NativeRhythm.swift','NativeArrangement.swift','NativeGrand.swift','NativeStudioViews.swift','StudioModel.swift','DettatoRunner.m','NativeNoteEditor.swift','NativeGuidedPractice.swift','NativeMusicLibrary.swift']:
  assert (app/n).is_file() and n in project,n
 models=['separator/vocals.onnx','dettato/transcriber.onnx','dettato/transcriber-taps.onnx','dettato/evidence.onnx','precision/piano_note_pedal.onnx','basic-pitch/nmp.onnx','transkun/transkun.onnx','transkun/transkun-heads.onnx']
 for n in models:assert (app/'NativeAssets'/n).stat().st_size>100000,n
@@ -135,3 +135,6 @@ assert hashlib.sha256(mono).hexdigest()=='fdbe74e5c5516c95a744007a6b7f43db71e877
 assert hashlib.sha256(icon).hexdigest()=='52ec256c1e8692a8adb35d996f88d7ab894b67f615cae5b4d75e19b5e28854db'
 assert 'CFBundleIcons' not in info
 print('Verified approved monochrome alternate, unchanged primary icon, and native icon selector.')
+
+assert info["NSBluetoothAlwaysUsageDescription"]
+print("Verified native MIDI editor, guided practice, library source registration and Bluetooth purpose.")
