@@ -68,53 +68,59 @@ jobs:
               f.write(f"APP_VERSION={version}\nAPP_BUILD={build}\n")
               f.write(f"IPA_DIR={pathlib.Path.cwd()}\n")
           PY
-      - name: Publish the latest verified IPA and retire older test downloads
+      - name: Replace the single verified Midiverse IPA
         shell: bash
         env:
           RUN_ID: ${{ steps.verified.outputs.run_id }}
           TARGET: ${{ steps.verified.outputs.target }}
         run: |
           set -euo pipefail
-          tag="midiverse-build-$RUN_ID"
+          # Fixed rolling release; its source tag never moves. The notes point to the exact
+          # build commit so the automatic source archive is not mistaken for the current IPA.
+          tag="midiverse-build-51880445229"
           digest="sha256:$(awk '{print $1}' "$IPA_DIR/Midiverse.ipa.sha256")"
           title="Midiverse $APP_VERSION (build $APP_BUILD)"
-          notes="Unsigned iPhone and iPad IPA built with Xcode 27.3 on GitHub Actions. Sign with your own authorized certificate and provisioning profile before installation. Build: https://github.com/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            # The first release used a lower-case asset name; rename without reuploading the IPA.
-            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > existing.json
-            jq -e --arg sha "$digest" 'any(.assets[]; (.name=="midiverse.ipa" or .name=="Midiverse.ipa") and .digest==$sha)' existing.json >/dev/null
-            if ! jq -e --arg sha "$digest" 'any(.assets[]; .name=="Midiverse.ipa" and .digest==$sha)' existing.json >/dev/null; then
-              asset_id=$(jq -er --arg sha "$digest" '.assets[] | select(.name=="midiverse.ipa" and .digest==$sha) | .id' existing.json)
-              gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" -f name=Midiverse.ipa >/dev/null
+          notes="Unsigned iPhone and iPad IPA built with Xcode 27.3 on GitHub Actions. Sign with your own authorized certificate and provisioning profile before installation. Latest build: https://github.com/$GITHUB_REPOSITORY/actions/runs/$RUN_ID . Exact source: https://github.com/$GITHUB_REPOSITORY/commit/$TARGET . The source archives attached to the fixed release tag are historical; use the exact source link for this IPA."
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > release.json
+          jq -e --arg tag "$tag" '.tag_name==$tag and .draft==false and .author.login=="github-actions[bot]"' release.json >/dev/null
+          if ! jq -e --arg sha "$digest" 'any(.assets[]; .name=="Midiverse.ipa" and .digest==$sha)' release.json >/dev/null; then
+            # Upload a staging asset while the previous download remains available.
+            pending="pending-$RUN_ID"
+            ln "$IPA_DIR/Midiverse.ipa" "$IPA_DIR/$pending"
+            gh release upload "$tag" "$IPA_DIR/$pending" --repo "$GITHUB_REPOSITORY" --clobber
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > release.json
+            next_id=$(jq -er --arg n "$pending" --arg sha "$digest" '.assets[] | select(.name==$n and .digest==$sha) | .id' release.json)
+            current_id=$(jq -r '.assets[] | select(.name=="Midiverse.ipa" or .name=="midiverse.ipa") | .id' release.json)
+            if [[ -n "$current_id" ]]; then
+              gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/assets/$current_id" -f "name=previous-$RUN_ID" >/dev/null
             fi
-            # GitHub treats release asset filenames case-insensitively on upload.
-            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > renamed.json
-            jq -e --arg sha "$digest" 'any(.assets[]; .name=="Midiverse.ipa" and .digest==$sha)' renamed.json >/dev/null
-            jq -r '.assets[] | select(.name=="midiverse.ipa.sha256") | .id' renamed.json | while read -r id; do
-              gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id"
-            done
-            gh release upload "$tag" "$IPA_DIR/Midiverse.ipa.sha256" --repo "$GITHUB_REPOSITORY" --clobber
-            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --title "$title" --notes "$notes" --latest
-          else
-            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$TARGET" \
-              --title "$title" --latest --notes "$notes" \
-              "$IPA_DIR/Midiverse.ipa" "$IPA_DIR/Midiverse.ipa.sha256"
+            if ! gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/assets/$next_id" -f name=Midiverse.ipa >/dev/null; then
+              if [[ -n "$current_id" ]]; then
+                gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/assets/$current_id" -f name=Midiverse.ipa >/dev/null
+              fi
+              exit 1
+            fi
           fi
-          # Keep the last working download until the new release, name, and exact digest are confirmed.
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > release.json
+          jq -e --arg sha "$digest" 'any(.assets[]; .name=="Midiverse.ipa" and .digest==$sha)' release.json >/dev/null
+          jq -r '.assets[] | select(.name=="midiverse.ipa.sha256") | .id' release.json | while read -r id; do
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id"
+          done
+          gh release upload "$tag" "$IPA_DIR/Midiverse.ipa.sha256" --repo "$GITHUB_REPOSITORY" --clobber
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --title "$title" --notes "$notes" --latest
           gh api "repos/$GITHUB_REPOSITORY/releases/latest" > latest.json
           jq -e --arg tag "$tag" --arg sha "$digest" '.tag_name==$tag and .draft==false and any(.assets[]; .name=="Midiverse.ipa" and .digest==$sha) and any(.assets[]; .name=="Midiverse.ipa.sha256")' latest.json >/dev/null
           echo "Verified $title: $digest"
-          # Delete only an obsolete lower-case checksum from this verified release.
-          jq -r '.assets[] | select(.name=="midiverse.ipa.sha256") | .id' latest.json | while read -r id; do
+          # Clean only staged/retired assets of our rolling release after its new IPA is verified.
+          jq -r '.assets[] | select(.name|test("^(previous|pending)-[0-9]+$")) | .id' latest.json | while read -r id; do
             gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id"
           done
-          # Retire only older workflow-managed release downloads. Preserve source tags and git history.
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > releases.json
-          jq -r --arg run "$RUN_ID" '.[][] | select(.tag_name|test("^midiverse-build-[0-9]+$")) | select(.author.login=="github-actions[bot]") | select(.body|contains("built with Xcode 27.3 on GitHub Actions.")) | select((.tag_name|sub("^midiverse-build-";"")|tonumber) < ($run|tonumber)) | .tag_name' releases.json | while read -r old_tag; do
+          jq -r --arg tag "$tag" '.[][] | select(.tag_name|test("^midiverse-build-[0-9]+$")) | select(.author.login=="github-actions[bot]") | select(.body|contains("built with Xcode 27.3 on GitHub Actions.")) | select(.tag_name!=$tag) | .tag_name' releases.json | while read -r old_tag; do
             gh release delete "$old_tag" --repo "$GITHUB_REPOSITORY" --yes
           done
-          # Remove prior downloadable build artifacts only after confirming the new release. Keep logs.
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" > artifacts.json
           jq -r --arg run "$RUN_ID" '.[].artifacts[] | select(.name|test("^midiverse-unsigned-[0-9]+$")) | select(.workflow_run.head_branch=="main" and .workflow_run.id!=null) | select(.workflow_run.id < ($run|tonumber)) | .id' artifacts.json | while read -r id; do
             gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"
           done
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" | jq -e --arg sha "$digest" 'any(.assets[]; .name=="Midiverse.ipa" and .digest==$sha) and ([.assets[] | select(.name|test("^(previous|pending)-[0-9]+$"))]|length==0)' >/dev/null
