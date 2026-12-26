@@ -11,6 +11,62 @@ struct NativeSheetResult {
     var summary: String
     var warning: String
 }
+
+// Use embedded SMuFL glyph coordinates before optical inference when a PDF
+// supplies a supported vector engraving. Nothing is downloaded or uploaded.
+private enum VectorPDFSource {
+    private static func string(_ stream:CGPDFStreamRef)->String? {
+        var format=CGPDFDataFormat.raw
+        guard let raw=CGPDFStreamCopyData(stream,&format),format == .raw else{return nil}
+        let data=raw as Data
+        guard data.count<8_000_000 else{return nil}
+        return String(data:data,encoding:.ascii)
+    }
+    static func extract(_ page:CGPDFPage,cancel:()->Bool)throws->NativeVectorScore.Drawing{
+        func fail(_ s:String)->SheetReadError{.message("Vector PDF: "+s)}
+        guard page.rotationAngle%360==0,let dictionary=page.dictionary else{throw fail("unsupported page rotation")}
+        let box=page.getBoxRect(.cropBox)
+        var sections=[String](),stream:CGPDFStreamRef?,array:CGPDFArrayRef?
+        if CGPDFDictionaryGetStream(dictionary,"Contents",&stream),let stream,let text=string(stream){
+            sections=[text]
+        }else if CGPDFDictionaryGetArray(dictionary,"Contents",&array),let array{
+            guard CGPDFArrayGetCount(array)<=128 else{throw fail("too many page content streams")}
+            for i in 0..<CGPDFArrayGetCount(array){
+                var item:CGPDFStreamRef?
+                guard CGPDFArrayGetStream(array,i,&item),let item,let text=string(item) else{throw fail("unsupported page content stream")}
+                sections.append(text)
+            }
+        }else{throw fail("no vector content")}
+        let content=sections.joined(separator:"\n")
+        guard content.utf8.count<8_000_000 else{throw fail("page content too large")}
+        var resources:CGPDFDictionaryRef?,current=dictionary
+        for _ in 0..<8 {
+            if CGPDFDictionaryGetDictionary(current,"Resources",&resources){break}
+            var parent:CGPDFDictionaryRef?
+            guard CGPDFDictionaryGetDictionary(current,"Parent",&parent),let parent else{break}
+            current=parent
+        }
+        var fonts:CGPDFDictionaryRef?
+        guard let resources,CGPDFDictionaryGetDictionary(resources,"Font",&fonts),let fonts else{throw fail("no embedded font resources")}
+        let regex=try! NSRegularExpression(pattern:#"/([A-Za-z0-9_.+#-]+)\s+[-+0-9.]+\s+Tf\b"#)
+        let names=Set(regex.matches(in:content,range:NSRange(content.startIndex...,in:content)).compactMap{m in Range(m.range(at:1),in:content).map{String(content[$0])}})
+        var maps=[String:[Int:Int]]()
+        for name in names{
+            if cancel(){throw CancellationError()}
+            var font:CGPDFDictionaryRef?
+            guard name.withCString({CGPDFDictionaryGetDictionary(fonts,$0,&font)}),let font else{continue}
+            var toUnicode:CGPDFStreamRef?
+            guard CGPDFDictionaryGetStream(font,"ToUnicode",&toUnicode),let toUnicode,let mapping=string(toUnicode) else{continue}
+            let map=NativeVectorScore.cmap(mapping)
+            if map.values.contains(where:{(0xE0A2...0xE0A4).contains($0) || $0==0xE050 || $0==0xE062}){maps[name]=map}
+        }
+        guard !maps.isEmpty else{throw fail("no positioned SMuFL symbols")}
+        let drawing=try NativeVectorScore.drawing(content:content,fonts:maps,pageLeft:Double(box.minX),pageTop:Double(box.maxY))
+        if cancel(){throw CancellationError()}
+        return drawing
+    }
+}
+
 private struct SheetRaster {
     let width: Int, height: Int
     let pixels: [UInt8]
@@ -267,7 +323,15 @@ enum NativeSheetReader {
                 let onsets=Set(score.notes.map(\.start)).count
                 guard score.notes.count>=2 else{return false}
                 if expectedBars>0 && abs(barCount-expectedBars)>1{return false}
-                if expectedOnsets>=8 && onsets<max(3,expectedOnsets/2){return false}
+                if expectedOnsets>=8 && (onsets<max(3,expectedOnsets/2) || onsets>expectedOnsets*3){return false}
+                // Catastrophic repeated decoder tokens can create hundreds of
+                // notes or a single sustained pitch across imaginary measures.
+                if expectedBars>0 {
+                    let meter=score.meters.first
+                    let ticks=SheetTicks.ppq*4*(meter?.numerator ?? 4)/max(1,meter?.denominator ?? 4)
+                    if score.length>ticks*(expectedBars+2)*2{return false}
+                }
+                if onsets>=24 && Set(score.notes.map(\.pitch)).count==1 && expectedOnsets>=8{return false}
                 return true
             }
             // Prefer the geometrically cropped, ordinary grayscale render.
@@ -300,7 +364,7 @@ enum NativeSheetReader {
                 let countPenalty=expectedOnsets>0 ? Double(abs(onsets-expectedOnsets))*0.4:0
                 return (satisfactory(c.0) ? 100:0)-barPenalty-countPenalty-Double(Set(c.0.warnings).count)*3-(c.1 ? 4:0)+Double(min(40,onsets))*0.25
             }
-            if let best=candidates.max(by:{quality($0)<quality($1)}),best.0.notes.count>=2 {
+            if let best=candidates.filter({satisfactory($0.0)}).max(by:{quality($0)<quality($1)}),best.0.notes.count>=2 {
                 var score=best.0
                 if best.1{score.warnings.append("Some musical voice structure needed recovery; check note timing.")}
                 if !satisfactory(score){score.warnings.append("The visual note or measure count was uncertain; the lesson may be incomplete.")}
@@ -308,11 +372,31 @@ enum NativeSheetReader {
             }
             throw SheetReadError.message(label+": "+lastIssue)
         }
-        var full=SheetTicks(),recognizedSystems=0,markedTempo=0,pedalPairs=0,missed=[String]()
+        var full=SheetTicks(),recognizedSystems=0,markedTempo=0,pedalPairs=0,missed=[String](),vectorPages=0
         for page in 0..<count {
             if cancel(){throw CancellationError()}
             let pageLabel="Page \(page+1) of \(count)"
             progress("Reading sheet · "+pageLabel)
+            var embeddedHeadCount=0
+            if let pdf,let p=pdf.page(at:page+1){
+                do{
+                    progress("Reading embedded notation · "+pageLabel)
+                    let drawing=try VectorPDFSource.extract(p,cancel:cancel)
+                    embeddedHeadCount=drawing.glyphs.filter{(0xE0A2...0xE0A4).contains($0.code)}.count
+                    let previous=full.writtenMeter.map{($0.numerator,$0.denominator)}
+                    var score=try NativeVectorScore.parse(drawing,pageWidth:Double(p.getBoxRect(.cropBox).width),previousMeter:previous,cancel:cancel)
+                    // Explicit numerical tempo is still read locally from the
+                    // page. No pitch or rhythm may be altered by text OCR.
+                    if let image=try? rasterize(p){
+                        let marks=readMarkings(image:image,system:nil,barlines:[],score:&score)
+                        markedTempo+=marks.0
+                    }
+                    pedalPairs+=score.pedals.count/2
+                    full.append(score);recognizedSystems+=1;vectorPages+=1
+                    continue
+                }catch is CancellationError{throw CancellationError()}
+                catch{progress("Reading printed notation · "+pageLabel)}
+            }
             let image:CGImage
             if let pdf,let p=pdf.page(at:page+1){image=try rasterize(p)}
             else if isPDF{throw SheetReadError.message("PDF page \(page+1) could not be opened.")}
@@ -370,6 +454,14 @@ enum NativeSheetReader {
                 }catch is CancellationError{throw CancellationError()}
                 catch{if pageScore.notes.isEmpty{pageMissed.append(pageLabel+" ("+error.localizedDescription+")")}}
             }
+            // The vector glyph count is independent evidence even when
+            // the full vector rhythm parser cannot handle a complex score.
+            // Never replace a real score with a visually impossible AI result.
+            if embeddedHeadCount>=8 && (pageScore.notes.count>Int(Double(embeddedHeadCount)*1.25) ||
+                                           pageScore.notes.count<max(3,embeddedHeadCount/2)){
+                pageMissed.append(pageLabel+" (optical output disagreed with the embedded notehead count)")
+                pageScore=SheetTicks()
+            }
             if !pageScore.notes.isEmpty{
                 full.append(pageScore);markedTempo+=pageTempos;pedalPairs+=pagePedals
                 recognizedSystems+=max(1,systems.count-pageMissed.count)
@@ -380,8 +472,8 @@ enum NativeSheetReader {
         if !missed.isEmpty{full.warnings.append("Some systems could not be read: "+missed.joined(separator:"; ")+". This is a partial lesson, not the complete score.")}
         if cancel(){throw CancellationError()}
         let lesson=try full.lesson(name:name)
-        let status=(missed.isEmpty ? "Sheet read":"Partial sheet")+" · \(lesson.notes.count) notes · \(count) page\(count==1 ? "":"s")"
-        var messages=["Optical recognition is a draft: check it against the original score. Printed rests, chords, ties, key and meter are read by AI. Common engraved pedal, dynamic and fermata shapes are checked separately when bar geometry is reliable. Complex notation, handwritten music and expression markings may still be missed."]
+        let status=(missed.isEmpty ? (vectorPages==count ? "Vector sheet read":"Sheet read"):"Partial sheet")+" · \(lesson.notes.count) notes · \(count) page\(count==1 ? "":"s")"
+        var messages=[vectorPages==count ? "The embedded music symbols were read directly and the durations of both hands were checked against the written measures. No AI-generated note guesses were used. Review complex phrasing and performance markings." : "Optical recognition is a draft: check it against the original score. Common engraved pedal, dynamic and fermata shapes are checked separately when bar geometry is reliable. Complex notation, handwritten music and expression markings may still be missed."]
         if markedTempo==0 {messages.append("No explicit numerical tempo was confidently read; practice tempo defaults to 120 BPM.") }
         else{messages.append("\(markedTempo) numerical tempo marking\(markedTempo==1 ? "":"s") applied.")}
         if pedalPairs>0{messages.append("\(pedalPairs) paired pedal indication\(pedalPairs==1 ? "":"s") applied approximately to recognized note onsets.")}
@@ -637,3 +729,4 @@ private enum SheetGlyphScanner {
         return result.sorted{$0.x0==$1.x0 ? $0.y0<$1.y0:$0.x0<$1.x0}
     }
 }
+
