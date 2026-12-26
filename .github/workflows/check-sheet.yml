@@ -5,6 +5,14 @@ on:
     paths:
       - 'TAAW/NativeSheetScore.swift'
       - 'TAAW/NativeMIDI.swift'
+      - 'TAAW/NativeNoteEditor.swift'
+      - 'TAAW/NativeMusicLibrary.swift'
+      - 'TAAW/NativeGuidedPractice.swift'
+      - 'Scripts/check-editor.sh'
+      - 'Scripts/check-library.sh'
+      - 'Scripts/EditorTests/**'
+      - 'Scripts/LibraryTests/**'
+      - 'Scripts/PracticeTests/**'
       - 'Scripts/check-sheet.sh'
       - 'Scripts/SheetTests/**'
       - '.github/workflows/check-sheet.yml'
@@ -22,10 +30,24 @@ jobs:
           sparse-checkout: |
             TAAW/NativeSheetScore.swift
             TAAW/NativeMIDI.swift
+            TAAW/NativeNoteEditor.swift
+            TAAW/NativeMusicLibrary.swift
+            TAAW/NativeGuidedPractice.swift
+            Scripts/check-editor.sh
+            Scripts/check-library.sh
+            Scripts/EditorTests/**
+            Scripts/LibraryTests/**
+            Scripts/PracticeTests/**
             Scripts/check-sheet.sh
             Scripts/SheetTests/**
       - run: swift --version
       - run: bash Scripts/check-sheet.sh
+      - run: bash Scripts/check-editor.sh
+      - run: bash Scripts/check-library.sh
+      - name: Guided practice regression
+        run: |
+          swiftc -parse-as-library TAAW/NativeGuidedPractice.swift Scripts/PracticeTests/PracticeTests.swift -o "$RUNNER_TEMP/midiverse-practice-tests"
+          "$RUNNER_TEMP/midiverse-practice-tests"
       - name: Build machine-local score verification executable
         run: |
           cat > "$RUNNER_TEMP/VectorCheck.swift" <<'SWIFT'
