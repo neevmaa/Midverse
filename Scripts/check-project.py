@@ -6,7 +6,7 @@ app=root/'TAAW'
 project=(root/'TAAW.xcodeproj/project.pbxproj').read_text()
 info=plistlib.loads((app/'Info.plist').read_bytes())
 assert info['CFBundleDisplayName']=='Midiverse'
-assert info['CFBundleShortVersionString']=='3.0.15' and info['CFBundleVersion']=='40'
+assert info['CFBundleShortVersionString']=='3.0.16' and info['CFBundleVersion']=='41'
 assert 'NSAppTransportSecurity' not in info
 ids=re.findall(r'^\s*([A-F0-9]{24})\b[^\n]*?=\s*\{isa\s*=',project,re.M)
 assert len(ids)==len(set(ids)) and set(ids)==set(re.findall(r'\b[A-F0-9]{24}\b',project))
@@ -122,3 +122,16 @@ mark=(app/'Assets.xcassets/LaunchWave.imageset/LaunchWave.png').read_bytes()
 assert mark[:8]==b'\x89PNG\r\n\x1a\n' and struct.unpack('!II',mark[16:24])==(1024,1024) and mark[25]==6
 assert hashlib.sha256(mark).hexdigest()=='73fe881cc7df7ee325c7ced1205741c8545131f7368d05691251597dd2fcf333'
 print('Verified approved transparent launch waveform, static black launch and one-shot native color strand animation.')
+
+# Alternate App Icon Sets are compiled by Xcode, rather than manually
+# injecting unsupported icon metadata or altering the default icon.
+assert project.count('ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES = AppIconMonochrome;')==2
+assert 'Label("App icon", systemImage: "app.dashed")' in appui
+assert 'changeAppIcon(to: nil)' in appui and 'changeAppIcon(to: "AppIconMonochrome")' in appui
+assert 'app.setAlternateIconName(name)' in appui and 'UIApplication.shared.alternateIconName' in appui
+mono=(app/'Assets.xcassets/AppIconMonochrome.appiconset/AppIconMonochrome.png').read_bytes()
+assert mono[:8]==b'\x89PNG\r\n\x1a\n' and struct.unpack('!II',mono[16:24])==(1024,1024) and mono[25]==2
+assert hashlib.sha256(mono).hexdigest()=='fdbe74e5c5516c95a744007a6b7f43db71e877ece5312942ae12e3de5e559f15'
+assert hashlib.sha256(icon).hexdigest()=='52ec256c1e8692a8adb35d996f88d7ab894b67f615cae5b4d75e19b5e28854db'
+assert 'CFBundleIcons' not in info
+print('Verified approved monochrome alternate, unchanged primary icon, and native icon selector.')

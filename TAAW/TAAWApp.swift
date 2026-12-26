@@ -25,6 +25,8 @@ struct StudioView: View {
     @State private var showPhotos = false
     @State private var selectedVideo: PhotosPickerItem?
     @State private var showRestart = false
+    @State private var activeIconName: String?
+    @State private var changingAppIcon = false
     var body: some View {
         // Standard system navigation bars, menu buttons, and sheets
         // automatically take on real Liquid Glass in iOS/iPadOS 26 and 27.
@@ -118,14 +120,31 @@ struct StudioView: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
+                        Menu {
+                            Button { changeAppIcon(to: nil) } label: {
+                                Label("Original · Color", systemImage: activeIconName == nil ? "checkmark" : "circle")
+                            }
+                            Button { changeAppIcon(to: "AppIconMonochrome") } label: {
+                                Label("Monochrome", systemImage: activeIconName == "AppIconMonochrome" ? "checkmark" : "circle")
+                            }
+                        } label: {
+                            Label("App icon", systemImage: "app.dashed")
+                        }
+                        .disabled(changingAppIcon)
                         Button { showAbout = true } label: { Label("About and help", systemImage: "info.circle") }
                         Button(role: .destructive) { showRestart = true } label: { Label("Restart studio", systemImage: "arrow.clockwise") }
                     } label: { Image(systemName: "ellipsis") }
                     .accessibilityLabel("Studio options")
                 }
             }
-            .task { model.start() }
-            .onChange(of: scenePhase) { _, phase in if phase == .background { model.command("stop") } }
+            .task {
+                model.start()
+                activeIconName = UIApplication.shared.alternateIconName
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .background { model.command("stop") }
+                if phase == .active { activeIconName = UIApplication.shared.alternateIconName }
+            }
             .photosPicker(isPresented: $showPhotos, selection: $selectedVideo, matching: .any(of: [.images, .videos]), preferredItemEncoding: .current)
             .onChange(of: selectedVideo) { _, item in
                 guard let item else { return }
@@ -155,6 +174,27 @@ struct StudioView: View {
         }
         .background(Color.black.ignoresSafeArea())
         .tint(StudioPalette.accent)
+    }
+
+    // Apple owns the Home Screen icon selection and confirmation. Passing
+    // nil restores the original icon; no reinstall, preference hacks or web API.
+    private func changeAppIcon(to name: String?) {
+        let app = UIApplication.shared
+        guard app.supportsAlternateIcons else {
+            model.notice = "This installation does not support alternate Home Screen icons."
+            return
+        }
+        guard !changingAppIcon, app.alternateIconName != name else { return }
+        changingAppIcon = true
+        app.setAlternateIconName(name) { error in
+            Task { @MainActor in
+                changingAppIcon = false
+                activeIconName = UIApplication.shared.alternateIconName
+                if let error {
+                    model.notice = "Could not change the app icon: " + error.localizedDescription
+                }
+            }
+        }
     }
 }
 
