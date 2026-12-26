@@ -87,6 +87,12 @@ jobs:
               asset_id=$(jq -er --arg sha "$digest" '.assets[] | select(.name=="midiverse.ipa" and .digest==$sha) | .id' existing.json)
               gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" -f name=Midiverse.ipa >/dev/null
             fi
+            # GitHub treats release asset filenames case-insensitively on upload.
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > renamed.json
+            jq -e --arg sha "$digest" 'any(.assets[]; .name=="Midiverse.ipa" and .digest==$sha)' renamed.json >/dev/null
+            jq -r '.assets[] | select(.name=="midiverse.ipa.sha256") | .id' renamed.json | while read -r id; do
+              gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id"
+            done
             gh release upload "$tag" "$IPA_DIR/Midiverse.ipa.sha256" --repo "$GITHUB_REPOSITORY" --clobber
             gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --title "$title" --notes "$notes" --latest
           else
