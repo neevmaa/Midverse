@@ -14,6 +14,6 @@ app="build/DerivedData/Build/Products/Release-iphoneos/TAAW.app"
 mkdir -p build/ipa/Payload
 rm -rf build/ipa/Payload/TAAW.app
 ditto "$app" build/ipa/Payload/TAAW.app
-rm -f build/midiverse.ipa
-(cd build/ipa && /usr/bin/zip -qry ../midiverse.ipa Payload)
-echo "Created build/midiverse.ipa. It must be signed with a valid provisioning profile and certificate before installation."
+rm -f build/Midiverse.ipa
+(cd build/ipa && /usr/bin/zip -qry ../Midiverse.ipa Payload)
+echo "Created build/Midiverse.ipa. It must be signed with a valid provisioning profile and certificate before installation."
