@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
-      actions: read
+      actions: write
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
@@ -29,11 +29,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == "workflow_run" ]]; then
-            run_id=$(jq -r '.workflow_run.id' "$GITHUB_EVENT_PATH")
-          else
-            run_id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow build-ios.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId')
-          fi
+          # Always select the newest successful main build, even if events arrive out of order.
+          run_id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow build-ios.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId')
           [[ "$run_id" =~ ^[0-9]+$ ]]
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" > run.json
           jq -e --arg repo "$GITHUB_REPOSITORY" '.path == ".github/workflows/build-ios.yml" and .head_repository.full_name == $repo and .head_branch == "main" and .status == "completed" and .conclusion == "success" and (.event == "push" or .event == "workflow_dispatch")' run.json >/dev/null
@@ -48,14 +45,19 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --pattern 'midiverse-unsigned-*' --dir dist
-          mapfile -t ipas < <(find dist -type f -name midiverse.ipa)
+          mapfile -t ipas < <(find dist -type f -iname midiverse.ipa)
           test "${#ipas[@]}" = 1
           cd "$(dirname "${ipas[0]}")"
-          sha256sum -c midiverse.ipa.sha256
-          unzip -tq midiverse.ipa
+          mapfile -t sums < <(find . -maxdepth 1 -type f -iname midiverse.ipa.sha256)
+          test "${#sums[@]}" = 1
+          sha256sum -c "${sums[0]}"
+          ipa="$(basename "${ipas[0]}")"
+          if [[ "$ipa" != Midiverse.ipa ]]; then mv "$ipa" Midiverse.ipa; fi
+          sha256sum Midiverse.ipa > Midiverse.ipa.sha256
+          unzip -tq Midiverse.ipa
           python3 - <<'PY'
           import zipfile, plistlib, pathlib, os, re
-          with zipfile.ZipFile("midiverse.ipa") as z:
+          with zipfile.ZipFile("Midiverse.ipa") as z:
               info=plistlib.loads(z.read("Payload/TAAW.app/Info.plist"))
           assert info["CFBundleDisplayName"]=="Midiverse"
           version=str(info["CFBundleShortVersionString"])
@@ -66,7 +68,7 @@ jobs:
               f.write(f"APP_VERSION={version}\nAPP_BUILD={build}\n")
               f.write(f"IPA_DIR={pathlib.Path.cwd()}\n")
           PY
-      - name: Publish verified IPA as a GitHub release
+      - name: Publish the latest verified IPA and retire older test downloads
         shell: bash
         env:
           RUN_ID: ${{ steps.verified.outputs.run_id }}
@@ -74,11 +76,39 @@ jobs:
         run: |
           set -euo pipefail
           tag="midiverse-build-$RUN_ID"
+          digest="sha256:$(awk '{print $1}' "$IPA_DIR/Midiverse.ipa.sha256")"
+          title="Midiverse $APP_VERSION (build $APP_BUILD)"
+          notes="Unsigned iPhone and iPad IPA built with Xcode 27.3 on GitHub Actions. Sign with your own authorized certificate and provisioning profile before installation. Build: https://github.com/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release already exists for this verified build."
-            exit 0
+            # The first release used a lower-case asset name; rename without reuploading the IPA.
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > existing.json
+            jq -e --arg sha "$digest" 'any(.assets[]; (.name=="midiverse.ipa" or .name=="Midiverse.ipa") and .digest==$sha)' existing.json >/dev/null
+            if ! jq -e --arg sha "$digest" 'any(.assets[]; .name=="Midiverse.ipa" and .digest==$sha)' existing.json >/dev/null; then
+              asset_id=$(jq -er --arg sha "$digest" '.assets[] | select(.name=="midiverse.ipa" and .digest==$sha) | .id' existing.json)
+              gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" -f name=Midiverse.ipa >/dev/null
+            fi
+            gh release upload "$tag" "$IPA_DIR/Midiverse.ipa.sha256" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --title "$title" --notes "$notes" --latest
+          else
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$TARGET" \
+              --title "$title" --latest --notes "$notes" \
+              "$IPA_DIR/Midiverse.ipa" "$IPA_DIR/Midiverse.ipa.sha256"
           fi
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$TARGET" \
-            --title "Midiverse $APP_VERSION (build $APP_BUILD)" --latest \
-            --notes "Unsigned iPhone and iPad IPA built with Xcode 27.3 on GitHub Actions. Sign with your own authorized certificate and provisioning profile before installation. Build: https://github.com/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" \
-            "$IPA_DIR/midiverse.ipa" "$IPA_DIR/midiverse.ipa.sha256"
+          # Keep the last working download until the new release, name, and exact digest are confirmed.
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" > latest.json
+          jq -e --arg tag "$tag" --arg sha "$digest" '.tag_name==$tag and .draft==false and any(.assets[]; .name=="Midiverse.ipa" and .digest==$sha) and any(.assets[]; .name=="Midiverse.ipa.sha256")' latest.json >/dev/null
+          echo "Verified $title: $digest"
+          # Delete only an obsolete lower-case checksum from this verified release.
+          jq -r '.assets[] | select(.name=="midiverse.ipa.sha256") | .id' latest.json | while read -r id; do
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id"
+          done
+          # Retire only older workflow-managed release downloads. Preserve source tags and git history.
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > releases.json
+          jq -r --arg run "$RUN_ID" '.[][] | select(.tag_name|test("^midiverse-build-[0-9]+$")) | select(.author.login=="github-actions[bot]") | select(.body|contains("built with Xcode 27.3 on GitHub Actions.")) | select((.tag_name|sub("^midiverse-build-";"")|tonumber) < ($run|tonumber)) | .tag_name' releases.json | while read -r old_tag; do
+            gh release delete "$old_tag" --repo "$GITHUB_REPOSITORY" --yes
+          done
+          # Remove prior downloadable build artifacts only after confirming the new release. Keep logs.
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" > artifacts.json
+          jq -r --arg run "$RUN_ID" '.[].artifacts[] | select(.name|test("^midiverse-unsigned-[0-9]+$")) | select(.workflow_run.head_branch=="main" and .workflow_run.id!=null) | select(.workflow_run.id < ($run|tonumber)) | .id' artifacts.json | while read -r id; do
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"
+          done
