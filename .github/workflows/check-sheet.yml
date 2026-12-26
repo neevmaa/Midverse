@@ -1,0 +1,28 @@
+name: Check score parser
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'TAAW/NativeSheetScore.swift'
+      - 'TAAW/NativeMIDI.swift'
+      - 'Scripts/check-sheet.sh'
+      - 'Scripts/SheetTests/**'
+      - '.github/workflows/check-sheet.yml'
+permissions:
+  contents: read
+jobs:
+  parser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            TAAW/NativeSheetScore.swift
+            TAAW/NativeMIDI.swift
+            Scripts/check-sheet.sh
+            Scripts/SheetTests/**
+      - run: swift --version
+      - run: bash Scripts/check-sheet.sh
