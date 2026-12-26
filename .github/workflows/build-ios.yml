@@ -7,6 +7,7 @@ on:
       - 'TAAW/**'
       - 'TAAW.xcodeproj/**'
       - 'Scripts/**'
+      - '!Scripts/build-unsigned-ipa.sh'
       - 'icons/**'
       - '.github/workflows/build-ios.yml'
 permissions:
@@ -52,15 +53,15 @@ jobs:
           python3 Scripts/verify-bundle.py "$app"
           mkdir -p dist/Payload
           ditto "$app" dist/Payload/TAAW.app
-          (cd dist && zip -qry -4 midiverse.ipa Payload)
-          unzip -tq dist/midiverse.ipa
-          (cd dist && shasum -a 256 midiverse.ipa | tee midiverse.ipa.sha256)
+          (cd dist && zip -qry -4 Midiverse.ipa Payload)
+          unzip -tq dist/Midiverse.ipa
+          (cd dist && shasum -a 256 Midiverse.ipa | tee Midiverse.ipa.sha256)
       - uses: actions/upload-artifact@v4
         with:
           name: midiverse-unsigned-${{ github.run_number }}
           path: |
-            dist/midiverse.ipa
-            dist/midiverse.ipa.sha256
+            dist/Midiverse.ipa
+            dist/Midiverse.ipa.sha256
           compression-level: 0
-          retention-days: 3
+          retention-days: 1
           if-no-files-found: error
