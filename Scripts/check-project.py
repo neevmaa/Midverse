@@ -6,7 +6,7 @@ app=root/'TAAW'
 project=(root/'TAAW.xcodeproj/project.pbxproj').read_text()
 info=plistlib.loads((app/'Info.plist').read_bytes())
 assert info['CFBundleDisplayName']=='Midiverse'
-assert info['CFBundleShortVersionString']=='3.0.14' and info['CFBundleVersion']=='39'
+assert info['CFBundleShortVersionString']=='3.0.15' and info['CFBundleVersion']=='40'
 assert 'NSAppTransportSecurity' not in info
 ids=re.findall(r'^\s*([A-F0-9]{24})\b[^\n]*?=\s*\{isa\s*=',project,re.M)
 assert len(ids)==len(set(ids)) and set(ids)==set(re.findall(r'\b[A-F0-9]{24}\b',project))
@@ -108,3 +108,17 @@ assert hashlib.sha256((app/'NativeAssets/sheet/tromr-q8_0.gguf').read_bytes()).h
 assert 'NativeVectorScore.parse' in (app/'NativeSheetReader.swift').read_text()
 assert 'VectorPDFSource.extract' in (app/'NativeSheetReader.swift').read_text()
 print('Verified direct embedded vector score recognition and strict optical fallback.')
+
+# Native color-strand startup storyboard replacement: static OS launch black,
+# accessible one-shot SwiftUI animation, no video, no WebView.
+assert info['UILaunchScreen']['UIColorName']=='LaunchBlack'
+assert 'WindowGroup { StudioLaunchRoot().preferredColorScheme(.dark) }' in appui
+assert 'private struct MidiverseLaunchAnimation: View' in appui
+assert 'TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion))' in appui
+assert '3_100_000_000' in appui and '550_000_000' in appui
+assert 'phase == .background && isLaunching' in appui
+assert 'layer.clipToLayer' in appui and 'drawStrand(strand, into: ctx, time: time)' in appui
+mark=(app/'Assets.xcassets/LaunchWave.imageset/LaunchWave.png').read_bytes()
+assert mark[:8]==b'\x89PNG\r\n\x1a\n' and struct.unpack('!II',mark[16:24])==(1024,1024) and mark[25]==6
+assert hashlib.sha256(mark).hexdigest()=='73fe881cc7df7ee325c7ced1205741c8545131f7368d05691251597dd2fcf333'
+print('Verified approved transparent launch waveform, static black launch and one-shot native color strand animation.')

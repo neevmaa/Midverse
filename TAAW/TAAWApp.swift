@@ -6,7 +6,7 @@ import CoreTransferable
 
 @main struct TAAWApp: App {
     var body: some Scene {
-        WindowGroup { StudioView().preferredColorScheme(.dark) }
+        WindowGroup { StudioLaunchRoot().preferredColorScheme(.dark) }
     }
 }
 
@@ -348,6 +348,223 @@ struct AboutStudio: View {
             .navigationTitle("About")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        }
+    }
+}
+
+
+// Native, one-shot launch animation. The iOS launch screen itself is static
+// black; this layer appears over the already-initializing studio on first open.
+private struct StudioLaunchRoot: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var isLaunching = true
+    @State private var launchStart = Date()
+
+    var body: some View {
+        ZStack {
+            StudioView()
+                .allowsHitTesting(!isLaunching)
+                .accessibilityHidden(isLaunching)
+            if isLaunching {
+                MidiverseLaunchAnimation(start: launchStart, reduceMotion: reduceMotion)
+                    .ignoresSafeArea()
+                    .transition(.opacity)
+                    .accessibilityHidden(true)
+                    .zIndex(1)
+            }
+        }
+        .background(Color.black.ignoresSafeArea())
+        .statusBarHidden(isLaunching)
+        .task {
+            guard isLaunching else { return }
+            launchStart = Date()
+            // Match the approved 3.1-second animation; never replay it when
+            // changing tabs, reopening a sheet, or returning from background.
+            do {
+                try await Task.sleep(nanoseconds: reduceMotion ? 550_000_000 : 3_100_000_000)
+            } catch { return }
+            finishLaunch()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background && isLaunching { isLaunching = false }
+        }
+    }
+
+    private func finishLaunch() {
+        guard isLaunching else { return }
+        if reduceMotion { isLaunching = false }
+        else { withAnimation(.easeOut(duration: 0.14)) { isLaunching = false } }
+    }
+}
+
+private struct MidiverseLaunchAnimation: View {
+    let start: Date
+    let reduceMotion: Bool
+
+    private struct Strand {
+        let color: Color
+        let startTime: Double
+        let arrival: Double
+        let points: [CGPoint]
+    }
+
+    private static func unit(_ value: Double) -> Double { min(1, max(0, value)) }
+    private static func smooth(_ from: Double, _ to: Double, _ value: Double) -> Double {
+        let x = unit((value - from) / (to - from))
+        return x * x * (3 - 2 * x)
+    }
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { timeline in
+            Canvas(opaque: true, colorMode: .nonLinear) { canvas, size in
+                let t = max(0, timeline.date.timeIntervalSince(start))
+                render(canvas, size: size, time: t)
+            }
+        }
+        .background(Color.black)
+    }
+
+    private func render(_ canvas: GraphicsContext, size: CGSize, time: Double) {
+        var ctx = canvas
+        ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.black))
+        guard size.width > 0, size.height > 0 else { return }
+        // The waveform has the same proportion as the approved phone preview.
+        // Endpoints extend outside the actual viewport, including iPad and landscape.
+        let scale = min(min(size.width / 720, size.height / 1000), 0.95)
+        let halfW = size.width / (2 * scale)
+        let halfH = size.height / (2 * scale)
+        ctx.translateBy(x: size.width / 2, y: size.height / 2)
+        ctx.scaleBy(x: scale, y: scale)
+        let logoRect = CGRect(x: -230, y: -213, width: 460, height: 460)
+        let logo = ctx.resolve(Image("LaunchWave"))
+        if reduceMotion {
+            ctx.draw(logo, in: logoRect)
+            return
+        }
+        let strands = [
+            Strand(color: Color(red: 178.0/255, green: 151.0/255, blue: 1),
+                   startTime: 0, arrival: 0.95,
+                   points: [CGPoint(x: -halfW-65, y: -halfH*0.61),
+                            CGPoint(x: -halfW*0.73, y: -halfH*0.16),
+                            CGPoint(x: -halfW*0.51, y: -halfH*0.44),
+                            CGPoint(x: -77, y: -76)]),
+            Strand(color: Color(red: 65.0/255, green: 112.0/255, blue: 1),
+                   startTime: 0.08, arrival: 1.06,
+                   points: [CGPoint(x: halfW+60, y: -halfH*0.62),
+                            CGPoint(x: halfW*0.46, y: -halfH*0.48),
+                            CGPoint(x: halfW*0.67, y: -halfH*0.22),
+                            CGPoint(x: 62, y: -89)]),
+            Strand(color: Color(red: 226.0/255, green: 234.0/255, blue: 1),
+                   startTime: 0.16, arrival: 1.16,
+                   points: [CGPoint(x: halfW*0.51, y: halfH+75),
+                            CGPoint(x: halfW*0.10, y: halfH*0.58),
+                            CGPoint(x: -halfW*0.61, y: halfH*0.29),
+                            CGPoint(x: -5, y: 94)])
+        ]
+        for strand in strands { drawStrand(strand, into: ctx, time: time) }
+
+        let fade = 1 - Self.smooth(2.55, 3.10, time)
+        guard fade > 0 else { return }
+        // A soft radial wave of visibility spreads inward from each arriving
+        // strand. The approved logo's actual translucent pixels supply color.
+        func drawLogo(in layer: inout GraphicsContext) {
+            if time < 2.05 {
+                layer.clipToLayer { mask in
+                    for s in strands {
+                        let radius = CGFloat(max(0, (time - (s.arrival - 0.12)) * 340))
+                        guard radius > 0 else { continue }
+                        let center = s.points[3]
+                        let inner = max(0, radius - 109)
+                        let strength = Self.smooth(s.arrival - 0.12, s.arrival + 0.20, time)
+                        let area = CGRect(x: center.x-radius, y: center.y-radius,
+                                          width: radius*2, height: radius*2)
+                        mask.fill(Path(ellipseIn: area),
+                                  with: .radialGradient(Gradient(colors: [.white.opacity(strength), .clear]),
+                                                        center: center, startRadius: inner, endRadius: radius))
+                    }
+                }
+            }
+            layer.draw(logo, in: logoRect)
+        }
+        ctx.drawLayer { halo in
+            halo.opacity = fade * 0.36
+            halo.addFilter(.blur(radius: 24))
+            halo.drawLayer { layer in drawLogo(in: &layer) }
+        }
+        ctx.drawLayer { primary in
+            primary.opacity = fade
+            drawLogo(in: &primary)
+        }
+        // A quiet moving glint follows the incoming colors before the mark settles.
+        let glintPhase = Self.unit((time - 1.05) / 0.78)
+        let glint = sin(Double.pi * glintPhase)
+        if glint > 0.001 {
+            ctx.drawLayer { light in
+                light.opacity = fade * 0.10 * glint
+                light.blendMode = .screen
+                light.clipToLayer { mask in drawLogo(in: &mask) }
+                let x = -160 + CGFloat(glintPhase) * 350
+                let band = CGRect(x: x - 62, y: -235, width: 124, height: 490)
+                light.fill(Path(band), with: .linearGradient(
+                    Gradient(colors: [.clear, .white, .clear]),
+                    startPoint: CGPoint(x: band.minX, y: 0),
+                    endPoint: CGPoint(x: band.maxX, y: 0)))
+            }
+        }
+    }
+
+    private func point(_ strand: Strand, _ value: Double, _ time: Double) -> CGPoint {
+        let v = CGFloat(value), u = 1 - v, p = strand.points
+        let a = u*u*u, b = 3*u*u*v, c = 3*u*v*v, d = v*v*v
+        let x = a*p[0].x + b*p[1].x + c*p[2].x + d*p[3].x
+        let y = a*p[0].y + b*p[1].y + c*p[2].y + d*p[3].y
+        let flutter = CGFloat(sin(value * Double.pi) * sin(11*value - 3.8*time) * 7*(1-value))
+        return CGPoint(x: x+flutter, y: y+flutter*0.48)
+    }
+
+    private func drawStrand(_ strand: Strand, into ctx: GraphicsContext, time: Double) {
+        let age = (time - strand.startTime) / (strand.arrival - strand.startTime)
+        guard age > 0, time < strand.arrival + 0.53 else { return }
+        let head = Self.unit(age < 1 ? 1-pow(1-age, 1.3) : 1)
+        let tail = age <= 1 ? max(0, head-0.68) :
+            0.32 + 0.68 * Self.smooth(strand.arrival, strand.arrival+0.42, time)
+        let fade = Self.smooth(strand.startTime, strand.startTime+0.12, time) *
+            (1-Self.smooth(strand.arrival+0.14, strand.arrival+0.43, time))
+        if head > tail && fade > 0 {
+            let curve = Path { p in
+                p.move(to: point(strand, tail, time))
+                for j in 1...64 {
+                    p.addLine(to: point(strand, tail+(head-tail)*Double(j)/64, time))
+                }
+            }
+            ctx.stroke(curve, with: .color(strand.color.opacity(0.045*fade)),
+                       style: StrokeStyle(lineWidth: 19, lineCap: .round, lineJoin: .round))
+            ctx.stroke(curve, with: .color(strand.color.opacity(0.12*fade)),
+                       style: StrokeStyle(lineWidth: 8, lineCap: .round, lineJoin: .round))
+            for j in 0..<52 {
+                let u = Double(j)/52, v = Double(j+1)/52
+                let taper = pow(sin(Double.pi*(u*0.92+0.03)), 0.65)
+                let segment = Path { p in
+                    p.move(to: point(strand, tail+(head-tail)*u, time))
+                    p.addLine(to: point(strand, tail+(head-tail)*v, time))
+                }
+                ctx.stroke(segment, with: .color(strand.color.opacity(0.86*fade*taper)),
+                           style: StrokeStyle(lineWidth: CGFloat(1.1+3*taper), lineCap: .round))
+                ctx.stroke(segment, with: .color(.white.opacity(0.34*fade*taper)),
+                           style: StrokeStyle(lineWidth: 0.65, lineCap: .round))
+            }
+        }
+        let arrival = Self.smooth(strand.arrival-0.23, strand.arrival+0.04, time) *
+            (1-Self.smooth(strand.arrival+0.09, strand.arrival+0.53, time))
+        if arrival > 0 {
+            let c = strand.points[3]
+            let rect = CGRect(x: c.x-64, y: c.y-64, width: 128, height: 128)
+            ctx.fill(Path(ellipseIn: rect), with: .radialGradient(
+                Gradient(stops: [.init(color: strand.color.opacity(0.24*arrival), location: 0),
+                                 .init(color: strand.color.opacity(0.065*arrival), location: 0.4),
+                                 .init(color: .clear, location: 1)]),
+                center: c, startRadius: 0, endRadius: 64))
         }
     }
 }
