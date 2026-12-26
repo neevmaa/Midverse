@@ -386,3 +386,370 @@ enum NativeTrOMRScore {
         return result
     }
 }
+
+
+// Vector SMuFL engravings contain actual noteheads, clefs, rests, flags,
+// and drawn stems/beams. This conservative reader uses their coordinates
+// and checks every measure against the written meter before producing MIDI.
+// Unsupported layouts fall back to optical recognition, never guessed notes.
+enum NativeVectorScore {
+    struct P: Equatable { var x: Double; var y: Double }
+    struct Line { var a:P; var b:P }
+    struct Box { var x0:Double; var y0:Double; var x1:Double; var y1:Double }
+    struct Glyph { var code:Int; var p:P }
+    struct Drawing {
+        var glyphs=[Glyph](); var lines=[Line](); var fills=[Box]()
+        var ties=[Line]()
+    }
+    private struct Matrix {
+        var a=1.0,b=0.0,c=0.0,d=1.0,e=0.0,f=0.0
+        init(){}
+        init(_ n:[Double]) {a=n[0];b=n[1];c=n[2];d=n[3];e=n[4];f=n[5]}
+        func at(_ p:P)->P {P(x:a*p.x+c*p.y+e,y:b*p.x+d*p.y+f)}
+        func then(_ other:Matrix)->Matrix {
+            Matrix([a*other.a+c*other.b,b*other.a+d*other.b,a*other.c+c*other.d,b*other.c+d*other.d,
+                    a*other.e+c*other.f+e,b*other.e+d*other.f+f])
+        }
+    }
+    private static func fail(_ s:String)->SheetReadError { .message("Vector notation: "+s) }
+    // Embedded ToUnicode CMaps support both individual mappings and compact
+    // scalar/array ranges. Only musical symbols in the SMuFL PUA are used.
+    static func cmap(_ text:String)->[Int:Int] {
+        let token = try! NSRegularExpression(pattern:"<[0-9A-Fa-f]+>|\\[|\\]|beginbfchar|endbfchar|beginbfrange|endbfrange")
+        let tokens=token.matches(in:text,range:NSRange(text.startIndex...,in:text)).compactMap{m->String? in Range(m.range,in:text).map{String(text[$0])}}
+        func hex(_ s:String)->Int? { guard s.first=="<",s.last==">" else{return nil};return Int(s.dropFirst().dropLast(),radix:16) }
+        var map=[Int:Int](),i=0
+        while i<tokens.count {
+            let type=tokens[i];i+=1
+            if type=="beginbfchar"{
+                while i+1<tokens.count,tokens[i] != "endbfchar" {
+                    if let a=hex(tokens[i]),let b=hex(tokens[i+1]),(0xE000...0xF8FF).contains(b){map[a]=b}
+                    i+=2
+                }
+            }else if type=="beginbfrange"{
+                while i+2<tokens.count,tokens[i] != "endbfrange"{
+                    guard let lo=hex(tokens[i]),let hi=hex(tokens[i+1]),hi>=lo,hi-lo<=4096 else{break}
+                    i+=2
+                    if tokens[i]=="["{
+                        i+=1;var code=lo
+                        while i<tokens.count,tokens[i] != "]"{
+                            if let v=hex(tokens[i]),(0xE000...0xF8FF).contains(v),code<=hi{map[code]=v}
+                            code+=1;i+=1
+                        }
+                        if i<tokens.count{i+=1}
+                    }else{
+                        if let v=hex(tokens[i]){for code in lo...hi where (0xE000...0xF8FF).contains(v+code-lo){map[code]=v+code-lo}}
+                        i+=1
+                    }
+                }
+            }
+        }
+        return map
+    }
+    // Parse the explicit positioning operations of vector score PDFs.
+    // Page user space is converted to top-left coordinates; nested graphic
+    // transforms are tracked. Reject multiglyph musical strings when the
+    // PDF does not explicitly position each glyph (font advances unknown).
+    static func drawing(content:String,fonts:[String:[Int:Int]],pageLeft:Double,pageTop:Double)throws->Drawing{
+        guard content.utf8.count<8_000_000 else{throw fail("page content too large")}
+        let re=try! NSRegularExpression(pattern:#"<[0-9A-Fa-f\s]+>|/[A-Za-z0-9_.+#-]+|\[[^\]]*\]|\((?:\\.|[^\\)])*\)|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?|[A-Za-z][A-Za-z*']*"#)
+        var g=Matrix(),stack=[Matrix](),tm=Matrix(),font="",args=[String](),paths=[[P]](),curve=false,curveEnd:Line?
+        var result=Drawing(),count=0
+        func world(_ x:Double,_ y:Double)->P{
+            let p=g.at(P(x:x,y:y));return P(x:p.x-pageLeft,y:pageTop-p.y)
+        }
+        func finish(stroke:Bool,fill:Bool){
+            for path in paths where path.count>=2 {
+                if stroke && !curve{
+                    for i in 1..<path.count {result.lines.append(Line(a:path[i-1],b:path[i]))}
+                }
+                if fill && !curve && (4...5).contains(path.count){
+                    let xs=path.map(\.x),ys=path.map(\.y)
+                    if let a=xs.min(),let b=xs.max(),let c=ys.min(),let d=ys.max(),b>a,d>c{
+                        result.fills.append(Box(x0:a,y0:c,x1:b,y1:d))
+                    }
+                }
+            }
+            if fill,curve,let line=curveEnd{ result.ties.append(line) }
+            paths=[];curve=false;curveEnd=nil
+        }
+        for match in re.matches(in:content,range:NSRange(content.startIndex...,in:content)) {
+            count+=1;if count>900_000{throw fail("too many drawing commands")}
+            guard let range=Range(match.range,in:content) else{continue}
+            let t=String(content[range])
+            if t.hasPrefix("/") || t.hasPrefix("<") || t.hasPrefix("[") || t.hasPrefix("(") || Double(t) != nil {
+                args.append(t);if args.count>128{args.removeAll()};continue
+            }
+            let n=args.compactMap(Double.init)
+            switch t{
+            case "q":stack.append(g);if stack.count>128{throw fail("graphics nesting too deep")}
+            case "Q":if let last=stack.popLast(){g=last}
+            case "cm":if n.count==6{g=g.then(Matrix(n))}
+            case "BT":tm=Matrix()
+            case "Tf":if let name=args.first,name.hasPrefix("/"){font=String(name.dropFirst())}
+            case "Tm":if n.count==6{tm=Matrix(n)}
+            case "Td","TD":if n.count==2{tm=tm.then(Matrix([1,0,0,1,n[0],n[1]]))}
+            case "Tj":
+                if let map=fonts[font],let code=args.last,code.hasPrefix("<"),code.hasSuffix(">"){
+                    let payload=code.dropFirst().dropLast().filter{!$0.isWhitespace}
+                    if payload.count != 4{throw fail("unpositioned multiple music symbols")}
+                    if let id=Int(payload,radix:16),let symbol=map[id]{
+                        let p=tm.at(P(x:0,y:0))
+                        result.glyphs.append(Glyph(code:symbol,p:world(p.x,p.y)))
+                    }
+                }
+            case "TJ":if fonts[font] != nil{throw fail("unpositioned music glyph array")}
+            case "m":if n.count==2{paths.append([world(n[0],n[1])])}
+            case "l":if n.count==2,!paths.isEmpty{paths[paths.count-1].append(world(n[0],n[1]))}
+            case "h":if let first=paths.last?.first,!paths.isEmpty,paths.last?.last != first{paths[paths.count-1].append(first)}
+            case "c","v","y":
+                if n.count>=4,let first=paths.last?.first{
+                    let p=world(n[n.count-2],n[n.count-1])
+                    if !curve{curveEnd=Line(a:first,b:p)}
+                    curve=true;paths[paths.count-1].append(p)
+                }
+            case "S","s":finish(stroke:true,fill:false)
+            case "f","f*","F":finish(stroke:false,fill:true)
+            case "B","B*","b","b*":finish(stroke:true,fill:true)
+            case "n":finish(stroke:false,fill:false)
+            default:break
+            }
+            args.removeAll(keepingCapacity:true)
+        }
+        guard result.glyphs.count<=12000,result.lines.count<=60000 else{throw fail("notation too dense")}
+        return result
+    }
+    private struct Staff {var top:Double;var bottom:Double;var space:Double}
+    private struct Head {var p:P;var pitch:Int;var staff:Int;var dur:Int;var stem:Int;var id:Int}
+    private struct Event {var x:Double;var dur:Int;var heads:[Head];var rest:Bool}
+    private struct Positioned {var head:Head;var index:Int;var start:Int;var end:Int}
+    private static let names=[0,2,4,5,7,9,11]
+    private static let restDuration=[0xE4E3:1920,0xE4E4:960,0xE4E5:480,0xE4E6:240,0xE4E7:120,0xE4E8:60,0xE4E9:30]
+    private static let flagBeams=[0xE240:1,0xE241:1,0xE242:2,0xE243:2,0xE244:3,0xE245:3,0xE246:4,0xE247:4]
+    private static let accidental=[0xE260:-1,0xE261:0,0xE262:1,0xE263:2,0xE264:-2]
+    private static func notehead(_ c:Int)->Bool{(0xE0A2...0xE0A4).contains(c)}
+    static func parse(_ drawing:Drawing,pageWidth:Double,previousMeter:(Int,Int)?=nil,cancel:()->Bool={false})throws->SheetTicks{
+        let glyphs=drawing.glyphs,lines=drawing.lines
+        let noteGlyphs=glyphs.filter{notehead($0.code)}
+        func bounded(_ p:P)->Bool{p.x.isFinite && p.y.isFinite && abs(p.x)<1_000_000 && abs(p.y)<1_000_000}
+        guard !noteGlyphs.isEmpty,(100...20_000).contains(pageWidth),glyphs.allSatisfy({bounded($0.p)}),lines.allSatisfy({bounded($0.a) && bounded($0.b)}) else{throw fail("no valid positioned noteheads")}
+        // A repeat/endings, ottava or unresolved key signature needs a more
+        // complete semantic reader. Decline rather than invent repeats/pitches.
+        guard !glyphs.contains(where:{(0xE040...0xE04D).contains($0.code) || (0xE510...0xE51F).contains($0.code)}) else{throw fail("unsupported navigation or octave notation")}
+        var rows=[Int:Double]()
+        for line in lines where abs(line.a.y-line.b.y)<0.14 && abs(line.a.x-line.b.x)>20{
+            rows[Int((line.a.y*10).rounded()),default:0]+=abs(line.a.x-line.b.x)
+        }
+        let ys=rows.filter{$0.value>pageWidth*0.44}.map{Double($0.key)/10}.sorted()
+        var staves=[Staff](),i=0
+        while i+4<ys.count{
+            let gap=(ys[i+4]-ys[i])/4
+            if gap>=2,gap<24,(0..<4).allSatisfy({abs(ys[i+$0+1]-ys[i+$0]-gap)<max(0.32,gap*0.07)}){
+                staves.append(Staff(top:ys[i],bottom:ys[i+4],space:gap));i+=5
+            }else{i+=1}
+        }
+        guard staves.count>=2,staves.count.isMultiple(of:2),staves.count<=40 else{throw fail("no clear piano grand staves")}
+        func staff(_ y:Double)->Int{
+            staves.indices.min(by:{abs(y-(staves[$0].top+staves[$0].bottom)/2)<abs(y-(staves[$1].top+staves[$1].bottom)/2)}) ?? 0
+        }
+        var meter=previousMeter
+        let digits=glyphs.filter{(0xE080...0xE089).contains($0.code)}
+        let first=staves[0],mid=(first.top+first.bottom)/2
+        let firstDigits=digits.filter{staff($0.p.y)==0}
+        if !firstDigits.isEmpty {
+            let upper=firstDigits.filter{$0.p.y<mid}.sorted{$0.p.x<$1.p.x}
+            let lower=firstDigits.filter{$0.p.y>mid}.sorted{$0.p.x<$1.p.x}
+            func number(_ g:[Glyph])->Int?{Int(g.map{String($0.code-0xE080)}.joined())}
+            guard let u=number(upper),let l=number(lower),(1...12).contains(u),[2,4,8,16].contains(l) else{throw fail("ambiguous written time signature")}
+            meter=(u,l)
+        }else if glyphs.contains(where:{$0.code==0xE08A && staff($0.p.y)==0}){meter=(4,4)}
+        else if glyphs.contains(where:{$0.code==0xE08B && staff($0.p.y)==0}){meter=(2,2)}
+        guard let meter else{throw fail("no written time signature")}
+        // Do not silently ignore meter changes after the initial grand staff.
+        if digits.contains(where:{staff($0.p.y)>1}) {throw fail("additional time signatures require optical verification")}
+        let nominal=SheetTicks.ppq*4*meter.0/meter.1
+        var score=SheetTicks(meters:[NativeMeter(tick:0,numerator:meter.0,denominator:meter.1)])
+        let clefs=glyphs.filter{$0.code==0xE050 || $0.code==0xE062}
+        let vertical=lines.filter{abs($0.a.x-$0.b.x)<0.2}.map{(x:$0.a.x,y0:min($0.a.y,$0.b.y),y1:max($0.a.y,$0.b.y))}
+        let stems=vertical.filter{$0.y1-$0.y0>=staves.map(\.space).min()!*1.55 && $0.y1-$0.y0<=staves.map(\.space).max()!*8.2}
+        let signs=glyphs.filter{accidental[$0.code] != nil}
+        var matchedSigns=Set<Int>(),headCount=0,positioned=[Positioned]()
+        var keyByHand=[Int:[Int:Int]]()
+        for sys in stride(from:0,to:staves.count,by:2){
+            if cancel(){throw CancellationError()}
+            let a=staves[sys],b=staves[sys+1],space=a.space
+            guard abs(a.space-b.space)<space*0.20,b.top>a.bottom,b.top-a.bottom<space*24 else{throw fail("unsupported staff separation")}
+            let barLines=vertical.filter{$0.y0<a.top+space*0.13 && $0.y1>b.top-space*0.13}.map(\.x).sorted()
+            var bars=[Double]()
+            for x in barLines{if let last=bars.last,x-last<space{continue};bars.append(x)}
+            guard bars.count>=2,bars.count<=80 else{throw fail("unclear measure boundaries")}
+            for bar in 0..<(bars.count-1){
+                if cancel(){throw CancellationError()}
+                let left=bars[bar],right=bars[bar+1]
+                var hands=[[Event](),[Event]()],lengths=[Int](),onsets=[(Double,Int,Int)]()
+                var durations=[(Head,Int,Int)]()
+                for (hi,si) in [sys,sys+1].enumerated(){
+                    let st=staves[si],g=st.space
+                    let selected=noteGlyphs.enumerated().filter{staff($0.element.p.y)==si && $0.element.p.x>left && $0.element.p.x<right}.sorted{$0.element.p.x<$1.element.p.x}
+                    let localRests=glyphs.filter{restDuration[$0.code] != nil && staff($0.p.y)==si && $0.p.x>left && $0.p.x<right}
+                    // Explicit key signatures are before the first rhythmic
+                    // event and precede a written meter. Confirm standard
+                    // letter order, otherwise defer to the optical reader.
+                    let localClefs=clefs.filter{staff($0.p.y)==si}
+                    var key=keyByHand[hi] ?? [:],inBar=[Int:Int]()
+                    if bar==0,let initialClef=localClefs.min(by:{$0.p.x<$1.p.x}){
+                        let rhythmX=(selected.map{$0.element.p.x}+localRests.map{$0.p.x}).min() ?? right
+                        let timeX=digits.filter{staff($0.p.y)==si}.map(\.p.x).min()
+                        let sigLimit=min(rhythmX-g*1.8,timeX ?? rhythmX-g*1.8)
+                        let candidate=signs.enumerated().filter{staff($0.element.p.y)==si && $0.element.p.x>initialClef.p.x+g && $0.element.p.x<sigLimit}.sorted{$0.element.p.x<$1.element.p.x}
+                        if !candidate.isEmpty{
+                            let vals=candidate.compactMap{accidental[$0.element.code]}
+                            guard vals.count<=7,Set(vals).count==1,let val=vals.first,abs(val)==1 else{throw fail("ambiguous key signature")}
+                            let order=val==1 ? [3,0,4,1,5,2,6]:[6,2,5,1,4,0,3]
+                            var found=[Int]();for c in candidate{
+                                let step=Int(((st.bottom-c.element.p.y)/(g/2)).rounded())
+                                let bottom=initialClef.code==0xE050 ? 30:18
+                                let degree=((bottom+step)%7+7)%7;found.append(degree)
+                            }
+                            guard found==Array(order.prefix(found.count)) else{throw fail("unconfirmed key signature")}
+                            key=Dictionary(uniqueKeysWithValues:found.map{($0,val)})
+                            keyByHand[hi]=key
+                            for c in candidate{matchedSigns.insert(c.offset)}
+                        }
+                    }
+                    var groups=[Int:[Head]]()
+                    for (idx,ng) in selected{
+                        let p=ng.p
+                        guard let clef=localClefs.filter({$0.p.x<p.x}).max(by:{$0.p.x<$1.p.x}) else{throw fail("note before clef")}
+                        let sf=(st.bottom-p.y)/(g/2),step=Int(sf.rounded())
+                        guard abs(sf-Double(step))<0.22 else{throw fail("notehead not on a staff step")}
+                        let degree=(clef.code==0xE050 ? 30:18)+step
+                        guard (0...62).contains(degree) else{throw fail("pitch outside a piano staff")}
+                        let near=signs.enumerated().filter{!matchedSigns.contains($0.offset) && staff($0.element.p.y)==si && $0.element.p.x>left && p.x>$0.element.p.x && p.x-$0.element.p.x<g*3 && abs($0.element.p.y-p.y)<g*0.30}.min(by:{abs($0.element.p.x-p.x)<abs($1.element.p.x-p.x)})
+                        if let near,let acc=accidental[near.element.code]{inBar[degree]=acc;matchedSigns.insert(near.offset)}
+                        let pitch=(degree/7+1)*12+names[degree%7]+(inBar[degree] ?? key[degree%7] ?? 0)
+                        guard (21...108).contains(pitch) else{throw fail("pitch outside the keyboard")}
+                        var dur=ng.code==0xE0A2 ? 1920:ng.code==0xE0A3 ? 960:480,stemID = -idx-1
+                        if ng.code != 0xE0A2 {
+                            let candidates=stems.enumerated().filter{_,s in
+                                min(abs(s.x-p.x),abs(s.x-(p.x+g*1.2)))<g*0.27 && s.y0-g*0.4<=p.y && p.y<=s.y1+g*0.4
+                            }
+                            func distance(_ x:Int)->Double{
+                                let s=stems[x]
+                                return min(abs(s.x-p.x),abs(s.x-(p.x+g*1.2)))+max(0,s.y0-p.y,p.y-s.y1)*0.2
+                            }
+                            guard let best=candidates.min(by:{distance($0.offset)<distance($1.offset)}) else{throw fail("notehead without a detected stem")}
+                            stemID=best.offset
+                            let stem=best.element,up=abs(stem.x-(p.x+g*1.2))<abs(stem.x-p.x),tip=up ? stem.y0:stem.y1
+                            if ng.code==0xE0A4 {
+                                let beams=drawing.fills.filter{$0.x1-$0.x0>=g*1.05 && $0.x1-$0.x0<pageWidth*0.5 && $0.y1-$0.y0<g*3 && $0.y1-$0.y0>g*0.25 && $0.x0-g*0.15<=stem.x && stem.x<=$0.x1+g*0.15 && $0.y0-g*1.65<=tip && tip<=$0.y1+g*1.65}.count
+                                let flag=glyphs.compactMap{f->Int? in
+                                    guard let count=flagBeams[f.code],abs(f.p.x-stem.x)<g*0.45,abs(f.p.y-tip)<g*0.8 else{return nil}
+                                    return count
+                                }.max() ?? 0
+                                let n=max(beams,flag);guard n<=4 else{throw fail("uncertain beam count")}
+                                dur=480/(1<<n)
+                            }
+                        }
+                        let dots=glyphs.filter{$0.code==0xE1E7 && staff($0.p.y)==si && $0.p.x>p.x+g*0.7 && $0.p.x<p.x+g*2.8 && abs($0.p.y-p.y)<g*0.7}.count
+                        if dots==1{dur=dur*3/2}else if dots==2{dur=dur*7/4}else if dots>2{throw fail("uncertain augmentation dots")}
+                        groups[stemID,default:[]].append(Head(p:p,pitch:pitch,staff:si,dur:dur,stem:stemID,id:idx))
+                        headCount+=1
+                    }
+                    for heads in groups.values{
+                        guard let h=heads.first,heads.allSatisfy({$0.dur==h.dur}) else{throw fail("conflicting chord durations")}
+                        hands[hi].append(Event(x:heads.map(\.p.x).min()!,dur:h.dur,heads:heads,rest:false))
+                    }
+                    for rest in localRests{
+                        if let d=restDuration[rest.code]{hands[hi].append(Event(x:rest.p.x,dur:rest.code==0xE4E3 ? nominal:d,heads:[],rest:true))}
+                    }
+                    let events=hands[hi].sorted{$0.x<$1.x}
+                    if events.count==1,events[0].rest,localRests.first?.code==0xE4E3{lengths.append(nominal);continue}
+                    guard !events.isEmpty else{throw fail("staff has no explicit notes or rests")}
+                    var columns=[[Event]]()
+                    for event in events{
+                        if let c=columns.last,let f=c.first,abs(event.x-f.x)<g*0.6{columns[columns.count-1].append(event)}
+                        else{columns.append([event])}
+                    }
+                    var t=0
+                    for column in columns{
+                        guard let f=column.first,let advance=column.map(\.dur).min(),advance>0 else{throw fail("invalid rhythm value")}
+                        onsets.append((f.x,t,hi))
+                        for e in column{for h in e.heads{durations.append((h,t,t+h.dur))}}
+                        t+=advance
+                    }
+                    lengths.append(t)
+                }
+                guard lengths.count==2,lengths[0]==lengths[1],lengths[0]>0,
+                      (lengths[0]==nominal || (score.length==0 && lengths[0]<nominal) || (sys+2==staves.count && bar+2==bars.count && lengths[0]<nominal)) else{throw fail("written hands disagree with measure duration")}
+                for x in onsets{for y in onsets where x.2 != y.2 && abs(x.0-y.0)<space*0.6{
+                    guard x.1==y.1 else{throw fail("simultaneous hands disagree")}
+                }}
+                let len=lengths[0]
+                guard durations.allSatisfy({$0.2<=len}) else{throw fail("note duration extends past a barline")}
+                for (head,start,end) in durations{
+                    let n=SheetTickNote(pitch:head.pitch,start:score.length+start,end:score.length+end,hand:head.staff.isMultiple(of:2) ? "R":"L")
+                    positioned.append(Positioned(head:head,index:score.notes.count,start:n.start,end:n.end));score.notes.append(n)
+                }
+                score.length+=len;score.barStarts.append(score.length)
+            }
+        }
+        guard headCount==noteGlyphs.count,matchedSigns.count==signs.count,!score.notes.isEmpty else{throw fail("not every printed note or accidental was accounted for")}
+        // Only merge a tie when a curve directly connects two consecutive
+        // identical staff pitches and the curve endpoints sit by the heads.
+        var removed=Set<Int>()
+        for curve in drawing.ties{
+            if cancel(){throw CancellationError()}
+            let lo=curve.a.x<curve.b.x ? curve.a:curve.b,hi=curve.a.x<curve.b.x ? curve.b:curve.a
+            for st in staves.indices{
+                let g=staves[st].space
+                guard hi.x-lo.x>g*1.0,abs(hi.y-lo.y)<g*0.65 else{continue}
+                let lower=positioned.filter{$0.head.staff==st && abs($0.head.p.x+g*0.6-lo.x)<g*1.4 && abs($0.head.p.y-lo.y)<g*0.9}
+                let upper=positioned.filter{$0.head.staff==st && abs($0.head.p.x+g*0.6-hi.x)<g*1.4 && abs($0.head.p.y-hi.y)<g*0.9}
+                for l in lower{
+                    let r=upper.filter{$0.head.pitch==l.head.pitch && $0.start==l.end && $0.index != l.index}
+                    if r.count==1,!removed.contains(l.index),!removed.contains(r[0].index){
+                        score.notes[l.index].end=score.notes[r[0].index].end;removed.insert(r[0].index)
+                    }
+                }
+            }
+        }
+        if !removed.isEmpty{score.notes=score.notes.enumerated().filter{!removed.contains($0.offset)}.map(\.element)}
+        // SMuFL dynamics affect velocity, without modifying the source pitches.
+        let dynamics:[Int:Double]=[0xE520:0.48,0xE522:0.82,0xE529:0.28,0xE52A:0.36,0xE52B:0.43,0xE52C:0.58,0xE52D:0.72,0xE52F:0.90,0xE530:0.96]
+        var marks=[(Int,Double)]()
+        for g in glyphs{if let v=dynamics[g.code]{
+            let s=staff(g.p.y)/2
+            if let n=positioned.filter({$0.head.staff/2==s}).min(by:{abs($0.head.p.x-g.p.x)<abs($1.head.p.x-g.p.x)}){
+                marks.append((n.start,v))
+            }
+        }}
+        marks.sort{$0.0<$1.0}
+        for i in score.notes.indices{if let m=marks.last(where:{$0.0<=score.notes[i].start}){score.notes[i].velocity=m.1}}
+        // Explicit SMuFL sustain-pedal marks and fermatas are associated with
+        // the nearest observed onset in their system. Open-ended pedals are
+        // not invented. Source: W3C SMuFL 1.4 keyboard techniques / holds.
+        var pedals=[(Int,Bool)](),holds=Set<Int>()
+        for glyph in glyphs where [0xE650,0xE655,0xE4C0,0xE4C1].contains(glyph.code){
+            let sys=staff(glyph.p.y)/2
+            guard let n=positioned.filter({$0.head.staff/2==sys}).min(by:{abs($0.head.p.x-glyph.p.x)<abs($1.head.p.x-glyph.p.x)}) else{continue}
+            if glyph.code==0xE650 || glyph.code==0xE655{pedals.append((n.start,glyph.code==0xE650))}
+            else{holds.insert(n.start)}
+        }
+        var down:Int?
+        for (tick,state) in pedals.sorted(by:{$0.0<$1.0}){
+            if state{if down==nil{down=tick}}
+            else if let begin=down,tick>begin{
+                score.pedals.append(SheetTickPedal(tick:begin,value:1));score.pedals.append(SheetTickPedal(tick:tick,value:0));down=nil
+            }
+        }
+        let nextTicks=Set(score.notes.map(\.start)).sorted()
+        for tick in holds.sorted(){
+            if let end=nextTicks.first(where:{$0>tick}) {
+                score.tempos.append(NativeTempo(tick:tick,bpm:80));score.tempos.append(NativeTempo(tick:end,bpm:120))
+            }
+        }
+        score.warnings.append("Embedded notation read directly; check complex ties, phrasing and expressive tempo changes against the printed score.")
+        return score
+    }
+}
