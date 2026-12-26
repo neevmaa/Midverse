@@ -12,8 +12,8 @@ permissions:
   contents: read
 jobs:
   parser:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
         with:
@@ -26,3 +26,36 @@ jobs:
             Scripts/SheetTests/**
       - run: swift --version
       - run: bash Scripts/check-sheet.sh
+      - name: Build machine-local score verification executable
+        run: |
+          cat > "$RUNNER_TEMP/VectorCheck.swift" <<'SWIFT'
+          import Foundation
+          @main struct VectorCheck {
+              struct Input: Decodable {
+                  var content: String
+                  var cmaps: [String:String]
+                  var pageLeft: Double
+                  var pageTop: Double
+                  var pageWidth: Double
+              }
+              static func main() throws {
+                  let input=try JSONDecoder().decode(Input.self,from:Data(contentsOf:URL(fileURLWithPath:CommandLine.arguments[1])))
+                  let drawing=try NativeVectorScore.drawing(content:input.content,fonts:input.cmaps.mapValues(NativeVectorScore.cmap),pageLeft:input.pageLeft,pageTop:input.pageTop)
+                  let score=try NativeVectorScore.parse(drawing,pageWidth:input.pageWidth)
+                  let meter=score.meters.first!
+                  print("Printed noteheads: \(drawing.glyphs.filter{(0xE0A2...0xE0A4).contains($0.code)}.count)")
+                  print("Playback notes: \(score.notes.count); measures: \(score.barStarts.count-1); meter: \(meter.numerator)/\(meter.denominator); ticks: \(score.length); unique pitches: \(Set(score.notes.map(\.pitch)).count)")
+              }
+          }
+          SWIFT
+          mkdir -p dist
+          swiftc -O -static-executable -o dist/vector-check Scripts/SheetTests/SheetStubs.swift TAAW/NativeMIDI.swift TAAW/NativeSheetScore.swift "$RUNNER_TEMP/VectorCheck.swift"
+          sha256sum dist/vector-check > dist/vector-check.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vector-parser-check
+          path: |
+            dist/vector-check
+            dist/vector-check.sha256
+          retention-days: 1
+          if-no-files-found: error
