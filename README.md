@@ -42,3 +42,9 @@ The updated recognizer includes an independent Apache-2.0 Polyphonic-TrOMR staff
 Open **Actions → Build Midiverse unsigned IPA → Run workflow**. The workflow checks the iOS 27.3 SDK, fetches the exact licensed high-resolution piano model, executes native command-line regression tests, and builds for physical iPhone/iPad hardware without a simulator. It verifies the complete app bundle and uploads `Midiverse.ipa` and its SHA-256 checksum for one day. The publish workflow verifies the IPA, updates the single rolling release and removes older test downloads only after the replacement is ready. [Download the latest IPA](https://github.com/neevmaa/Midverse/releases/latest/download/Midiverse.ipa). Sign the unsigned IPA using your own authorized signing identity before installation. No signing keys or provisioning profiles belong in this repository.
 
 For a local checkout, first run `bash Scripts/fetch-build-assets.sh`. The large piano model is fetched from its pinned upstream CC BY 4.0 ONNX export and checked against its original SHA-256; all bundled resources are checked by the build workflow. Third-party license and attribution notices are in `TAAW/NativeAssets` and `TAAW/Vendor`. No license is granted for the app's own source or branding merely by making the repository public.
+
+## Contribute & Support
+
+Thoughtful feedback, bug reports and improvements help this project grow. If you enjoy the app and would like to support its continued development, you can buy NIMA a coffee.
+
+[![Support NIMA](docs/donate.svg)](https://buymeacoffee.com/flyapp)
